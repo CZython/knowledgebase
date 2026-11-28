@@ -153,7 +153,11 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
     let mut any_task = false;
     for &i in &items {
         match &doc.blocks[i] {
-            Block::ListItem { task, inlines, children } if children.is_empty() => {
+            Block::ListItem {
+                task,
+                inlines,
+                children,
+            } if children.is_empty() => {
                 texts.push(flat_text(inlines));
                 if let Some(state) = task {
                     tasks.push(*state);
@@ -307,8 +311,8 @@ pub fn split_paragraph(
     new_body.push_str(&after_md);
     if had_trailing_nl {
         new_body.push('\n'); // restore the span's own trailing terminator
-        // so the suffix (which begins at the NEXT line after the span)
-        // still reads as a separate block.
+                             // so the suffix (which begins at the NEXT line after the span)
+                             // still reads as a separate block.
     }
     new_body.push_str(&body[edit.body_range.end..]);
     new_body
@@ -362,7 +366,11 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
             let is_task = !tasks.is_empty();
             let boxed = |k: usize| -> String {
                 if is_task {
-                    let x = if tasks.get(k).copied().unwrap_or(false) { 'x' } else { ' ' };
+                    let x = if tasks.get(k).copied().unwrap_or(false) {
+                        'x'
+                    } else {
+                        ' '
+                    };
                     format!(" [{x}]")
                 } else {
                     String::new()

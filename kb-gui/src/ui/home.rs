@@ -70,11 +70,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(8.0);
         ui.horizontal_centered(|ui| {
             if ui.button("Open existing page…").clicked() {
-                let abs = app
-                    .state()
-                    .pages
-                    .first()
-                    .map(|p| p.abs_path.clone());
+                let abs = app.state().pages.first().map(|p| p.abs_path.clone());
                 if let Some(abs) = abs {
                     app.open_page(&abs);
                 }
@@ -99,20 +95,22 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
             ui.weak(format!("{} matches", rows.len()));
         }
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for hit in &rows {
-                let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
-                let resp = ui
-                    .selectable_label(false, format!("▤ {title}"))
-                    .on_hover_text(&hit.rel_path);
-                if resp.clicked() {
-                    app.open_page(&hit.abs_path);
-                    return;
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for hit in &rows {
+                    let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
+                    let resp = ui
+                        .selectable_label(false, format!("▤ {title}"))
+                        .on_hover_text(&hit.rel_path);
+                    if resp.clicked() {
+                        app.open_page(&hit.abs_path);
+                        return;
+                    }
+                    ui.weak(hit.rel_path.clone());
+                    ui.add_space(3.0);
                 }
-                ui.weak(hit.rel_path.clone());
-                ui.add_space(3.0);
-            }
-        });
+            });
     } else if searching {
         ui.weak("Searching…");
     } else if !query.trim().is_empty() {

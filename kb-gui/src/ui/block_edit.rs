@@ -158,7 +158,15 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
             paint_widget(ui, salt, &mut text, edit);
             if text != pre_text {
-                commit_block(app, &prefix, &md_body, &edits, splicable_pos - 1, edit, &text);
+                commit_block(
+                    app,
+                    &prefix,
+                    &md_body,
+                    &edits,
+                    splicable_pos - 1,
+                    edit,
+                    &text,
+                );
             }
             if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 app.state_mut().wysiwyg_editing = None;
@@ -249,12 +257,7 @@ fn split_frontmatter(body: &str) -> (String, String) {
 /// available width (the parent `ui.vertical` scope in `preview::paint`
 /// provides the finite width allocation). egui mutates `text` in place on
 /// user input.
-fn paint_widget(
-    ui: &mut egui::Ui,
-    salt: (usize, usize),
-    text: &mut String,
-    edit: &BlockEdit,
-) {
+fn paint_widget(ui: &mut egui::Ui, salt: (usize, usize), text: &mut String, edit: &BlockEdit) {
     match &edit.kind {
         super::splice::BlockKind::Heading(level) => {
             // BUG 3: headings render *multiline* so Enter inserts a `\n`
@@ -354,10 +357,8 @@ fn commit_block(
     edit: &BlockEdit,
     new_text: &str,
 ) {
-    if !matches!(
-        edit.kind,
-        BlockKind::Heading(_) | BlockKind::Paragraph
-    ) || !new_text.contains('\n')
+    if !matches!(edit.kind, BlockKind::Heading(_) | BlockKind::Paragraph)
+        || !new_text.contains('\n')
     {
         // No newline (or a kind that treats newlines as intra-block): plain edit.
         commit(app, prefix, md_body, edit, new_text);

@@ -1075,7 +1075,10 @@ mod tests {
     #[test]
     fn rewrite_wikilinks_pipe_label() {
         let s = "see [[the-target|the label]] for more";
-        assert_eq!(rewrite_wikilinks(s), "see [the label](kb:the-target) for more");
+        assert_eq!(
+            rewrite_wikilinks(s),
+            "see [the label](kb:the-target) for more"
+        );
     }
 
     #[test]
@@ -1139,9 +1142,7 @@ mod tests {
                 let link = inlines
                     .iter()
                     .find_map(|i| match i {
-                        Inline::Link { href, label } => {
-                            Some((href.clone(), flat_text(label)))
-                        }
+                        Inline::Link { href, label } => Some((href.clone(), flat_text(label))),
                         _ => None,
                     })
                     .expect("a link");
