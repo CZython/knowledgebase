@@ -224,7 +224,11 @@ impl App {
                 typ: p.type_.clone(),
                 rel_path: p.rel_path.clone(),
                 body: String::new(),
-                uuid: if p.uuid.is_empty() { None } else { Some(p.uuid.clone()) },
+                uuid: if p.uuid.is_empty() {
+                    None
+                } else {
+                    Some(p.uuid.clone())
+                },
             })
             .collect()
     }
@@ -293,10 +297,7 @@ impl App {
         if let Some(worker) = &self.worker {
             // Unscoped Home search (Home is the global surface; rail scope
             // does not apply here). Worker does the SQL off-thread.
-            worker.send(data::Cmd::Search {
-                query,
-                scope: None,
-            });
+            worker.send(data::Cmd::Search { query, scope: None });
         } else {
             // Worker not up yet (frame 0). Reset; a later tick will fire.
             self.home_search_in_flight = None;

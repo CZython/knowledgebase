@@ -35,7 +35,11 @@ use super::md::{self, Align, Block, Doc, Inline};
 /// `handler` receives each clicked link's href; `true` means the click was
 /// handled internally (e.g. resolved to a corpus page and `open_page` was
 /// called), `false` falls back to the system browser via `ui.ctx().open_url`.
-pub fn paint_doc_with<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &Doc, handler: &mut H) {
+pub fn paint_doc_with<H: FnMut(&str) -> bool + ?Sized>(
+    ui: &mut egui::Ui,
+    doc: &Doc,
+    handler: &mut H,
+) {
     for &idx in &doc.root {
         paint_block_impl(ui, doc, idx, handler);
     }
@@ -44,12 +48,22 @@ pub fn paint_doc_with<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &
 /// Paint a single arena block with a link-click handler. Used by the WYSIWYG
 /// pass (G4), which paints splicable blocks as editable widgets and falls
 /// back to this for the non-splicable ones (list / quote / table / …).
-pub fn paint_single_with<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &Doc, idx: usize, handler: &mut H) {
+pub fn paint_single_with<H: FnMut(&str) -> bool + ?Sized>(
+    ui: &mut egui::Ui,
+    doc: &Doc,
+    idx: usize,
+    handler: &mut H,
+) {
     paint_block_impl(ui, doc, idx, handler);
 }
 
 /// Paint a single arena block (and recurse into containers).
-fn paint_block_impl<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &Doc, idx: usize, handler: &mut H) {
+fn paint_block_impl<H: FnMut(&str) -> bool + ?Sized>(
+    ui: &mut egui::Ui,
+    doc: &Doc,
+    idx: usize,
+    handler: &mut H,
+) {
     let Some(block) = doc.blocks.get(idx) else {
         return;
     };
@@ -64,7 +78,11 @@ fn paint_block_impl<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &Do
             ui.add_space(8.0);
         }
         Block::Code { lang, text } => paint_code_block(ui, lang, text),
-        Block::List { items, ordered, start } => {
+        Block::List {
+            items,
+            ordered,
+            start,
+        } => {
             paint_list(ui, doc, *ordered, *start, items, handler);
         }
         Block::ListItem { .. } => {
@@ -78,7 +96,11 @@ fn paint_block_impl<H: FnMut(&str) -> bool + ?Sized>(ui: &mut egui::Ui, doc: &Do
             });
             ui.add_space(8.0);
         }
-        Block::Table { aligns, header, rows } => paint_table(ui, aligns, header, rows),
+        Block::Table {
+            aligns,
+            header,
+            rows,
+        } => paint_table(ui, aligns, header, rows),
         Block::Rule => {
             ui.add_space(6.0);
             ui.separator();
@@ -333,7 +355,11 @@ fn paint_list<H: FnMut(&str) -> bool + ?Sized>(
             ui,
             doc,
             item_idx,
-            if ordered { Some(start + i as u64) } else { None },
+            if ordered {
+                Some(start + i as u64)
+            } else {
+                None
+            },
             handler,
         );
     }
@@ -349,7 +375,12 @@ fn paint_list_item<H: FnMut(&str) -> bool + ?Sized>(
     let Some(block) = doc.blocks.get(idx) else {
         return;
     };
-    let Block::ListItem { task, inlines, children } = block else {
+    let Block::ListItem {
+        task,
+        inlines,
+        children,
+    } = block
+    else {
         return;
     };
     let marker = match (task, number) {

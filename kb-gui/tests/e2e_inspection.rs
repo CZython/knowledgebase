@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use egui::{Key, Modifiers, Pos2, PointerButton};
+use egui::{Key, Modifiers, PointerButton, Pos2};
 use egui_inspection::protocol::{read_message, write_message, Request, Response};
 
 type NodeMap = HashMap<egui::accesskit::NodeId, egui::accesskit::Node>;
@@ -55,10 +55,13 @@ fn free_port() -> u16 {
 }
 
 fn which(binary: &str) -> bool {
-    if std::env::var_os("PATH").is_none() { return false; }
+    if std::env::var_os("PATH").is_none() {
+        return false;
+    }
     Command::new("which")
         .arg(binary)
-        .stdout(Stdio::null()).stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -66,7 +69,9 @@ fn which(binary: &str) -> bool {
 
 fn ensure_display() -> Option<String> {
     if let Ok(d) = std::env::var("DISPLAY") {
-        if !d.trim().is_empty() { return Some(d); }
+        if !d.trim().is_empty() {
+            return Some(d);
+        }
     }
     if !which("Xvfb") {
         eprintln!("[e2e] no DISPLAY and no Xvfb in PATH — skipping");
@@ -77,7 +82,9 @@ fn ensure_display() -> Option<String> {
         if let Ok(child) = Command::new("Xvfb")
             .arg(&display)
             .args(["-screen", "0", "1280x800x24", "-nolisten", "tcp"])
-            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
         {
             *XVFB_CHILD.lock().unwrap() = Some(child);
             thread::sleep(Duration::from_millis(300));
@@ -102,23 +109,33 @@ fn seed_corpus(base: &Path) -> PathBuf {
     let db_path = base.join("kb.db");
     let db = kb_db::Db::open(&db_path).expect("open test db");
     db.migrate().expect("migrate");
-    db.add_root(corpus.to_str().unwrap(), None, true).expect("add_root");
+    db.add_root(corpus.to_str().unwrap(), None, true)
+        .expect("add_root");
     let summary = kb_db::refresh::refresh(&db).unwrap_or_else(|e| panic!("refresh: {e}"));
     eprintln!(
         "[e2e] seed: indexed={} skipped_no_type={} gc={} roots_walked={} note={}",
         summary.indexed, summary.skipped_no_type, summary.gc, summary.roots_walked, summary.note
     );
-    assert!(summary.indexed >= 1, "seed page was not indexed (would leave the GUI with 0 pages)");
+    assert!(
+        summary.indexed >= 1,
+        "seed page was not indexed (would leave the GUI with 0 pages)"
+    );
     drop(db);
     corpus
 }
 
-struct Cleanup { path: PathBuf }
+struct Cleanup {
+    path: PathBuf,
+}
 impl Cleanup {
-    fn new(path: PathBuf) -> Self { Self { path } }
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
 }
 impl Drop for Cleanup {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.path); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +162,8 @@ fn spawn_gui(db_path: &PathBuf) -> Result<(GuiProcess, u16), String> {
         // a full pipe buffer would eventually block the child on a write.
         // `Stdio::null()` is the safe "drain" (we don't need the bytes; the
         // inspection wire carries the diagnostic signal we act on).
-        .stdout(Stdio::null()).stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
 
@@ -158,10 +176,20 @@ fn spawn_gui(db_path: &PathBuf) -> Result<(GuiProcess, u16), String> {
             return Ok((GuiProcess { handle: child }, port));
         }
         if Instant::now() >= deadline {
-            let stderr = child.stderr.as_mut().map(|s| { let mut b = String::new(); let _ = s.read_to_string(&mut b); b }).unwrap_or_default();
+            let stderr = child
+                .stderr
+                .as_mut()
+                .map(|s| {
+                    let mut b = String::new();
+                    let _ = s.read_to_string(&mut b);
+                    b
+                })
+                .unwrap_or_default();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("kb-gui did not open inspection port {port} within 60 s\nstderr:\n{stderr}"));
+            return Err(format!(
+                "kb-gui did not open inspection port {port} within 60 s\nstderr:\n{stderr}"
+            ));
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -182,18 +210,25 @@ impl Drop for GuiProcess {
 // inspection client
 // ---------------------------------------------------------------------------
 
-pub struct Client { stream: TcpStream }
+pub struct Client {
+    stream: TcpStream,
+}
 
 impl Client {
     pub fn connect(port: u16) -> Result<Self, String> {
         let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("connect: {e}"))?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-        s.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| e.to_string())?;
+        s.set_write_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| e.to_string())?;
         let mut hdr = [0u8; 8];
-        s.read_exact(&mut hdr).map_err(|e| format!("handshake read: {e}"))?;
-        if &hdr[0..4] != b"eins" { return Err(format!("handshake magic mismatch: {:?}", &hdr[..4])); }
+        s.read_exact(&mut hdr)
+            .map_err(|e| format!("handshake read: {e}"))?;
+        if &hdr[0..4] != b"eins" {
+            return Err(format!("handshake magic mismatch: {:?}", &hdr[..4]));
+        }
         let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         if version != egui_inspection::protocol::PROTOCOL_VERSION {
             return Err(format!("egui_inspection version mismatch (peer={version})"));
@@ -212,7 +247,10 @@ impl Client {
 
     pub fn info(&mut self) -> Result<(Option<String>, String), String> {
         match self.request(&Request::GetInfo)? {
-            Response::Info { label, egui_version } => Ok((label, egui_version)),
+            Response::Info {
+                label,
+                egui_version,
+            } => Ok((label, egui_version)),
             r => Err(format!("expected Info, got {r:?}")),
         }
     }
@@ -254,8 +292,12 @@ impl Client {
 
     pub fn tree(&mut self) -> Result<egui::accesskit::TreeUpdate, String> {
         match self.request(&Request::GetTree)? {
-            Response::Tree { accesskit: Some(t), .. } => Ok(t),
-            Response::Tree { accesskit: None, .. } => Err("GetTree: no tree (not painted?)".into()),
+            Response::Tree {
+                accesskit: Some(t), ..
+            } => Ok(t),
+            Response::Tree {
+                accesskit: None, ..
+            } => Err("GetTree: no tree (not painted?)".into()),
             r => Err(format!("expected Tree, got {r:?}")),
         }
     }
@@ -265,14 +307,38 @@ impl Client {
 // egui event builders
 // ---------------------------------------------------------------------------
 
-fn no_mods() -> Modifiers { Modifiers { alt: false, ctrl: false, shift: false, mac_cmd: false, command: false } }
-fn ctrl_mods(shift: bool) -> Modifiers { Modifiers { alt: false, ctrl: true, shift, mac_cmd: true, command: true } }
-
-fn key_event(key: Key, pressed: bool, mods: Modifiers) -> egui::Event {
-    egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }
+fn no_mods() -> Modifiers {
+    Modifiers {
+        alt: false,
+        ctrl: false,
+        shift: false,
+        mac_cmd: false,
+        command: false,
+    }
+}
+fn ctrl_mods(shift: bool) -> Modifiers {
+    Modifiers {
+        alt: false,
+        ctrl: true,
+        shift,
+        mac_cmd: true,
+        command: true,
+    }
 }
 
-fn mods_event(m: Modifiers) -> egui::Event { egui::Event::ModifiersChanged(m) }
+fn key_event(key: Key, pressed: bool, mods: Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: mods,
+    }
+}
+
+fn mods_event(m: Modifiers) -> egui::Event {
+    egui::Event::ModifiersChanged(m)
+}
 
 /// Both accesskit text-input roles egui can report for a `TextEdit`: `singleline`
 /// → `TextInput`, `multiline` → `MultilineTextInput` (egui builder.rs:1116-1126).
@@ -289,8 +355,18 @@ fn rect_centre(r: &egui::accesskit::Rect) -> Pos2 {
 fn click_at(events: &mut Vec<egui::Event>, pos: Pos2) {
     let m = no_mods();
     events.push(egui::Event::PointerMoved(pos));
-    events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true,  modifiers: m });
-    events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: m });
+    events.push(egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: m,
+    });
+    events.push(egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: m,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +375,9 @@ fn click_at(events: &mut Vec<egui::Event>, pos: Pos2) {
 
 fn flatten_tree(tree: &egui::accesskit::TreeUpdate) -> (NodeMap, egui::accesskit::NodeId) {
     let mut nodes = NodeMap::new();
-    for (id, node) in &tree.nodes { nodes.insert(*id, node.clone()); }
+    for (id, node) in &tree.nodes {
+        nodes.insert(*id, node.clone());
+    }
     let root = match &tree.tree {
         Some(t) => t.root,
         None => egui::accesskit::NodeId(0),
@@ -318,9 +396,13 @@ fn find_node(
         pred: &mut impl FnMut(&egui::accesskit::Node) -> bool,
     ) -> Option<egui::accesskit::NodeId> {
         let n = nodes.get(&id)?;
-        if pred(n) { return Some(id); }
+        if pred(n) {
+            return Some(id);
+        }
         for &c in n.children() {
-            if let Some(x) = walk(c, nodes, pred) { return Some(x); }
+            if let Some(x) = walk(c, nodes, pred) {
+                return Some(x);
+            }
         }
         None
     }
@@ -334,7 +416,9 @@ fn wait_for_tree(
 ) -> Result<egui::accesskit::TreeUpdate, String> {
     loop {
         if let Ok(tree) = c.tree() {
-            if pred(&tree) { return Ok(tree); }
+            if pred(&tree) {
+                return Ok(tree);
+            }
         }
         if Instant::now() >= deadline {
             return Err("wait_for_tree: timed out".into());
@@ -356,7 +440,9 @@ fn dump_tree(c: &mut Client, what: &str) {
         while let Some(id) = stack.pop() {
             if let Some(n) = nodes.get(&id) {
                 order.push((id, n));
-                for &ch in n.children().iter().rev() { stack.push(ch); }
+                for &ch in n.children().iter().rev() {
+                    stack.push(ch);
+                }
             }
         }
         for (id, n) in order {
@@ -401,18 +487,27 @@ fn e2e_inspection() {
     let db_path = base.join("kb.db");
     let (gui, port) = match spawn_gui(&db_path) {
         Ok(g) => g,
-        Err(msg) => { eprintln!("[e2e] {msg} — skipping"); return; }
+        Err(msg) => {
+            eprintln!("[e2e] {msg} — skipping");
+            return;
+        }
     };
     eprintln!("[e2e] kb-gui running, inspection on {port}");
 
     let mut c = match Client::connect(port) {
         Ok(c) => c,
-        Err(msg) => { eprintln!("[e2e] connect: {msg} — skipping"); return; }
+        Err(msg) => {
+            eprintln!("[e2e] connect: {msg} — skipping");
+            return;
+        }
     };
 
     let (label, egui_version) = c.info().expect("GetInfo");
     eprintln!("[e2e] GetInfo: label={label:?} egui={egui_version}");
-    assert!(label.as_deref() == Some("kb-gui"), "expected label Some(\"kb-gui\"), got {label:?}");
+    assert!(
+        label.as_deref() == Some("kb-gui"),
+        "expected label Some(\"kb-gui\"), got {label:?}"
+    );
 
     // --- wait for the initial paint (window exists)
     wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
@@ -425,19 +520,19 @@ fn e2e_inspection() {
     // --- Ctrl+N → New-note dialog
     let _ = c.settle(16);
     c.shortcut(Key::N, false).unwrap();
-    let tree = match wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| {
-                n.role() == egui::accesskit::Role::Window
-                    && n.label().map(|l| l.contains("New note")).unwrap_or(false)
-            }).is_some()
-        },
-    ) {
+    let tree = match wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::Window
+                && n.label().map(|l| l.contains("New note")).unwrap_or(false)
+        })
+        .is_some()
+    }) {
         Ok(tree) => tree,
-        Err(e) => { dump_tree(&mut c, &format!("AFTER Ctrl+N, not found (e={e})")); panic!("dialog did not open (see dump)"); }
+        Err(e) => {
+            dump_tree(&mut c, &format!("AFTER Ctrl+N, not found (e={e})"));
+            panic!("dialog did not open (see dump)");
+        }
     };
     eprintln!("[e2e] New-note dialog open");
 
@@ -445,7 +540,8 @@ fn e2e_inspection() {
     // dialog subtree so we don't pick the home screen's search box)
     let (nodes, root) = flatten_tree(&tree);
     let dialog = find_node(&nodes, root, |n| {
-        n.role() == egui::accesskit::Role::Window && n.label().map(|l| l.contains("New note")).unwrap_or(false)
+        n.role() == egui::accesskit::Role::Window
+            && n.label().map(|l| l.contains("New note")).unwrap_or(false)
     })
     .expect("dialog node not found");
     let title_field = find_node(&nodes, dialog, |n| {
@@ -461,14 +557,16 @@ fn e2e_inspection() {
         c.apply_events(evs).unwrap();
     }
     thread::sleep(Duration::from_millis(60));
-    c.apply_events(vec![egui::Event::Text(title.clone())]).unwrap();
+    c.apply_events(vec![egui::Event::Text(title.clone())])
+        .unwrap();
     thread::sleep(Duration::from_millis(80));
     // Verify the title actually landed in the dialog's field (otherwise the
     // Create button stays disabled and the click below does nothing).
     if let Ok(t) = c.tree() {
         let (n2, r2) = flatten_tree(&t);
         let d2 = find_node(&n2, r2, |n| {
-            n.role() == egui::accesskit::Role::Window && n.label().map(|l| l.contains("New note")).unwrap_or(false)
+            n.role() == egui::accesskit::Role::Window
+                && n.label().map(|l| l.contains("New note")).unwrap_or(false)
         });
         match d2 {
             Some(d) => {
@@ -487,21 +585,19 @@ fn e2e_inspection() {
     eprintln!("[e2e] typed title: {title:?}");
 
     // --- click Create
-    let tree = wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| {
-                n.role() == egui::accesskit::Role::Button
-                    && n.label().map(|l| l == "Create").unwrap_or(false)
-            }).is_some()
-        },
-    )
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label().map(|l| l == "Create").unwrap_or(false)
+        })
+        .is_some()
+    })
     .expect("Create button not found within 15 s");
     let (nodes, root) = flatten_tree(&tree);
     let create = find_node(&nodes, root, |n| {
-        n.role() == egui::accesskit::Role::Button && n.label().map(|l| l == "Create").unwrap_or(false)
+        n.role() == egui::accesskit::Role::Button
+            && n.label().map(|l| l == "Create").unwrap_or(false)
     })
     .expect("Create node");
     let cn = nodes.get(&create).unwrap();
@@ -524,7 +620,10 @@ fn e2e_inspection() {
         thread::sleep(Duration::from_millis(80));
     }
     let initial = fs::read_to_string(&e2e_file).expect("read created file");
-    assert!(initial.contains(&title), "created file lacks the title; got:\n{initial}");
+    assert!(
+        initial.contains(&title),
+        "created file lacks the title; got:\n{initial}"
+    );
     eprintln!("[e2e] created file verified: {e2e_file:?}");
 
     // Open the newly-created page. The `Created` handler sends `OpenPage`
@@ -538,29 +637,39 @@ fn e2e_inspection() {
         // `TextInput` value (the Formatted body or the Raw editor). The Home
         // "Recent" row keeps the title in a `label` only, so matching `value`
         // disambiguates "page is open" from "page is listed".
-        find_node(&n, r, |n| n.value().map(|v| v.contains(&title)).unwrap_or(false))
-            .is_some()
+        find_node(&n, r, |n| {
+            n.value().map(|v| v.contains(&title)).unwrap_or(false)
+        })
+        .is_some()
     };
-    if !wait_for_tree(&mut c, Instant::now() + Duration::from_secs(4), &mut page_open).is_ok() {
+    if !wait_for_tree(
+        &mut c,
+        Instant::now() + Duration::from_secs(4),
+        &mut page_open,
+    )
+    .is_ok()
+    {
         eprintln!("[e2e] page had not auto-opened; opening it via the Home 'Recent' list");
         // Find the Recent-row Button (label contains "▤  <title>") and click.
-        let (n, r) = flatten_tree(&wait_for_tree(
-            &mut c,
-            Instant::now() + Duration::from_secs(10),
-            &mut |t| {
+        let (n, r) = flatten_tree(
+            &wait_for_tree(&mut c, Instant::now() + Duration::from_secs(10), &mut |t| {
                 let (n, r) = flatten_tree(t);
                 find_node(&n, r, |n| {
                     n.role() == egui::accesskit::Role::Button
                         && n.label().map(|l| l.contains(&title)).unwrap_or(false)
-                }).is_some()
-            },
-        ).unwrap_or_else(|e| {
-            dump_tree(&mut c, &format!("page row not found in Recent ({e})"));
-            panic!("could not find the created page in the Home list to open it")
-        }));
+                })
+                .is_some()
+            })
+            .unwrap_or_else(|e| {
+                dump_tree(&mut c, &format!("page row not found in Recent ({e})"));
+                panic!("could not find the created page in the Home list to open it")
+            }),
+        );
         let row = find_node(&n, r, |n| {
-            n.role() == egui::accesskit::Role::Button && n.label().map(|l| l.contains(&title)).unwrap_or(false)
-        }).expect("row node");
+            n.role() == egui::accesskit::Role::Button
+                && n.label().map(|l| l.contains(&title)).unwrap_or(false)
+        })
+        .expect("row node");
         let rb = n.get(&row).unwrap().bounds().expect("row bounds");
         let mut evs = Vec::new();
         click_at(&mut evs, rect_centre(&rb));
@@ -573,7 +682,10 @@ fn e2e_inspection() {
         &mut page_open,
     )
     .unwrap_or_else(|e| {
-        dump_tree(&mut c, &format!("page did not open in Formatted view ({e})"));
+        dump_tree(
+            &mut c,
+            &format!("page did not open in Formatted view ({e})"),
+        );
         panic!("the created page did not open in Formatted view (see dump)")
     });
     eprintln!("[e2e] page open in Formatted view");
@@ -593,8 +705,13 @@ fn e2e_inspection() {
         for id in nodes.keys() {
             let n = nodes.get(id).unwrap();
             if n.value().map(|v| v.contains(&title)).unwrap_or(false) {
-                eprintln!("[e2e]   id={} role={:?} value={:?} bounds={:?}",
-                    id.0, n.role(), n.value(), n.bounds());
+                eprintln!(
+                    "[e2e]   id={} role={:?} value={:?} bounds={:?}",
+                    id.0,
+                    n.role(),
+                    n.value(),
+                    n.bounds()
+                );
             }
         }
         eprintln!("[e2e] --- end title nodes ---");
@@ -606,7 +723,9 @@ fn e2e_inspection() {
     let heading = find_node(&nodes, root, |n| {
         (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
             && n.value().map(|v| v == title).unwrap_or(false)
-            && n.bounds().map(|b| b.x0 > 303.0 && b.x1 < 900.0 && b.y0 > 45.0).unwrap_or(false)
+            && n.bounds()
+                .map(|b| b.x0 > 303.0 && b.x1 < 900.0 && b.y0 > 45.0)
+                .unwrap_or(false)
     })
     .expect("center document heading not found");
     let h = nodes.get(&heading).unwrap();
@@ -625,27 +744,25 @@ fn e2e_inspection() {
     // The heading should now be a text edit in edit mode. BUG 3 made headings
     // render *multiline* (so Enter splits instead of losing focus), so its
     // accesskit role is `MultilineTextInput` — but match either to be robust.
-    let tree = match wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| {
-                is_textedit(n.role())
-                    && n.value().map(|v| v.contains(&title)).unwrap_or(false)
-            }).is_some()
-        },
-    ) {
+    let tree = match wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role()) && n.value().map(|v| v.contains(&title)).unwrap_or(false)
+        })
+        .is_some()
+    }) {
         Ok(t) => t,
         Err(e) => {
-            dump_tree(&mut c, &format!("heading did not enter WYSIWYG edit mode after click ({e})"));
+            dump_tree(
+                &mut c,
+                &format!("heading did not enter WYSIWYG edit mode after click ({e})"),
+            );
             panic!("heading did not enter WYSIWYG edit mode after click (see dump)");
         }
     };
     let (nodes, root) = flatten_tree(&tree);
     let edit = find_node(&nodes, root, |n| {
-        is_textedit(n.role())
-            && n.value().map(|v| v.contains(&title)).unwrap_or(false)
+        is_textedit(n.role()) && n.value().map(|v| v.contains(&title)).unwrap_or(false)
     })
     .expect("WYSIWYG edit field");
     let e_node = nodes.get(&edit).unwrap();
@@ -655,21 +772,34 @@ fn e2e_inspection() {
     let right = Pos2::new(eb.x1 as f32 - 5.0, (eb.y0 + eb.y1) as f32 / 2.0);
     c.apply_events(vec![
         egui::Event::PointerMoved(right),
-        egui::Event::PointerButton { pos: right, button: PointerButton::Primary, pressed: true,  modifiers: m },
-        egui::Event::PointerButton { pos: right, button: PointerButton::Primary, pressed: false, modifiers: m },
-    ]).unwrap();
+        egui::Event::PointerButton {
+            pos: right,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        },
+        egui::Event::PointerButton {
+            pos: right,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        },
+    ])
+    .unwrap();
     // Move cursor to end of line (End within a field places at end-of-line).
     c.apply_events(vec![
-        key_event(Key::End, true,  no_mods()),
+        key_event(Key::End, true, no_mods()),
         key_event(Key::End, false, no_mods()),
-    ]).unwrap();
+    ])
+    .unwrap();
     let marker1 = format!("[WYSIWYG-RUST-MRK-{pid}]");
     // Type marker1 into the WYSIWYG heading field. The field is a single-line
     // heading (or a multiline field for a paragraph block). The commit fires
     // on every render where the field text differs from the previous frame,
     // so typing marker1 + a settle is enough to commit the change to the
     // in-memory page body.
-    c.apply_events(vec![egui::Event::Text(format!(" {marker1}"))]).unwrap();
+    c.apply_events(vec![egui::Event::Text(format!(" {marker1}"))])
+        .unwrap();
     let _ = c.settle(16);
     eprintln!("[e2e] WYSIWYG-typed {marker1:?}");
 
@@ -679,7 +809,9 @@ fn e2e_inspection() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let content = fs::read_to_string(&e2e_file).ok().unwrap_or_default();
-        if content.contains(&marker1) { break; }
+        if content.contains(&marker1) {
+            break;
+        }
         if Instant::now() >= deadline {
             panic!("expected {marker1:?} on disk after WYSIWYG save; got:\n{content}");
         }
@@ -709,42 +841,58 @@ fn e2e_inspection() {
     // to the document end; WYSIWYG then edits it in place.
     let check_marker = format!("CHECKITEM-{pid}");
     c.shortcut(Key::E, false).unwrap();
-    let tree = wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| n.role() == egui::accesskit::Role::MultilineTextInput).is_some()
-        },
-    )
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::MultilineTextInput
+        })
+        .is_some()
+    })
     .expect("Raw editor did not appear for checklist seed (Ctrl+E)");
     let (nodes, root) = flatten_tree(&tree);
-    let raw = find_node(&nodes, root, |n| n.role() == egui::accesskit::Role::MultilineTextInput)
-        .expect("raw editor node");
+    let raw = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::MultilineTextInput
+    })
+    .expect("raw editor node");
     let rn = nodes.get(&raw).unwrap();
     let rb = rn.bounds().unwrap();
     let m = no_mods();
     let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, rb.y0 as f32 + 20.0);
     c.apply_events(vec![
         egui::Event::PointerMoved(top),
-        egui::Event::PointerButton { pos: top, button: PointerButton::Primary, pressed: true,  modifiers: m },
-        egui::Event::PointerButton { pos: top, button: PointerButton::Primary, pressed: false, modifiers: m },
-    ]).unwrap();
+        egui::Event::PointerButton {
+            pos: top,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        },
+        egui::Event::PointerButton {
+            pos: top,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        },
+    ])
+    .unwrap();
     let m = ctrl_mods(false);
     c.apply_events(vec![
-        key_event(Key::End, true,  m),
+        key_event(Key::End, true, m),
         key_event(Key::End, false, m),
-    ]).unwrap();
+    ])
+    .unwrap();
     c.apply_events(vec![egui::Event::Text(format!(
         "\n- [ ] {check_marker}-one\n- [x] {check_marker}-two\n"
-    ))]).unwrap();
+    ))])
+    .unwrap();
     thread::sleep(Duration::from_millis(80));
     eprintln!("[e2e] Raw-seeded checklist items");
     c.shortcut(Key::S, false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let content = fs::read_to_string(&e2e_file).ok().unwrap_or_default();
-        if content.contains(&format!("{check_marker}-two")) { break; }
+        if content.contains(&format!("{check_marker}-two")) {
+            break;
+        }
         if Instant::now() >= deadline {
             panic!("seeded checklist not on disk; got:\n{content}");
         }
@@ -759,26 +907,31 @@ fn e2e_inspection() {
     // Find an item node by its text value and click it — the list block's click
     // target (block_edit.rs read mode) covers the whole list rect, so a click
     // on any item enters edit mode for the list.
-    let tree = wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| {
-                (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
-                    && n.value().map(|v| v.contains(&check_marker)).unwrap_or(false)
-            }).is_some()
-        },
-    )
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+                && n.value()
+                    .map(|v| v.contains(&check_marker))
+                    .unwrap_or(false)
+        })
+        .is_some()
+    })
     .unwrap_or_else(|e| {
-        dump_tree(&mut c, &format!("seeded checklist not visible in WYSIWYG read mode ({e})"));
+        dump_tree(
+            &mut c,
+            &format!("seeded checklist not visible in WYSIWYG read mode ({e})"),
+        );
         panic!("seeded checklist not visible in WYSIWYG read mode (see dump)");
     });
     let (nodes, root) = flatten_tree(&tree);
     let item = find_node(&nodes, root, |n| {
         (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
-            && n.value().map(|v| v.contains(&check_marker)).unwrap_or(false)
-    }).expect("a checklist item node");
+            && n.value()
+                .map(|v| v.contains(&check_marker))
+                .unwrap_or(false)
+    })
+    .expect("a checklist item node");
     let ib = nodes.get(&item).unwrap().bounds().unwrap();
     let ic = rect_centre(&ib);
     eprintln!("[e2e] clicking checklist item at {ic:?}");
@@ -791,42 +944,62 @@ fn e2e_inspection() {
 
     // The list should now be a multiline TextEdit whose value carries the item
     // texts (BUG 2: checklists are splicable, not read-only).
-    let tree = match wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| {
-                is_textedit(n.role()) && n.value().map(|v| v.contains(&check_marker)).unwrap_or(false)
-            }).is_some()
-        },
-    ) {
+    let tree = match wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role())
+                && n.value()
+                    .map(|v| v.contains(&check_marker))
+                    .unwrap_or(false)
+        })
+        .is_some()
+    }) {
         Ok(t) => t,
         Err(e) => {
-            dump_tree(&mut c, &format!("checklist did not enter WYSIWYG edit mode after click ({e})"));
+            dump_tree(
+                &mut c,
+                &format!("checklist did not enter WYSIWYG edit mode after click ({e})"),
+            );
             panic!("checklist did not enter WYSIWYG edit mode after click (see dump)");
         }
     };
     let (nodes, root) = flatten_tree(&tree);
     let field = find_node(&nodes, root, |n| {
-        is_textedit(n.role()) && n.value().map(|v| v.contains(&check_marker)).unwrap_or(false)
-    }).expect("checklist WYSIWYG edit field");
+        is_textedit(n.role())
+            && n.value()
+                .map(|v| v.contains(&check_marker))
+                .unwrap_or(false)
+    })
+    .expect("checklist WYSIWYG edit field");
     let fb = nodes.get(&field).unwrap().bounds().unwrap();
     let m = no_mods();
     let right = Pos2::new(fb.x1 as f32 - 5.0, (fb.y0 + fb.y1) as f32 / 2.0);
     c.apply_events(vec![
         egui::Event::PointerMoved(right),
-        egui::Event::PointerButton { pos: right, button: PointerButton::Primary, pressed: true,  modifiers: m },
-        egui::Event::PointerButton { pos: right, button: PointerButton::Primary, pressed: false, modifiers: m },
-    ]).unwrap();
+        egui::Event::PointerButton {
+            pos: right,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        },
+        egui::Event::PointerButton {
+            pos: right,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        },
+    ])
+    .unwrap();
     // Move caret to the very end of the list field.
     c.apply_events(vec![
-        key_event(Key::End, true,  no_mods()),
+        key_event(Key::End, true, no_mods()),
         key_event(Key::End, false, no_mods()),
-    ]).unwrap();
+    ])
+    .unwrap();
     let check3 = format!("{check_marker}-three");
     // A newline in the list field = a new item (BUG 2 continuation).
-    c.apply_events(vec![egui::Event::Text(format!("\n{check3}"))]).unwrap();
+    c.apply_events(vec![egui::Event::Text(format!("\n{check3}"))])
+        .unwrap();
     let _ = c.settle(16);
     eprintln!("[e2e] WYSIWYG added checklist item {check3:?}");
 
@@ -834,7 +1007,9 @@ fn e2e_inspection() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let content = fs::read_to_string(&e2e_file).ok().unwrap_or_default();
-        if content.contains(&check3) { break; }
+        if content.contains(&check3) {
+            break;
+        }
         if Instant::now() >= deadline {
             panic!("expected {check3:?} on disk after WYSIWYG list save; got:\n{content}");
         }
@@ -845,17 +1020,19 @@ fn e2e_inspection() {
 
     // --- Raw: Ctrl+E → multiline editor → Ctrl+End → append → save.
     c.shortcut(Key::E, false).unwrap();
-    let tree = wait_for_tree(
-        &mut c,
-        Instant::now() + Duration::from_secs(15),
-        &mut |t| {
-            let (n, r) = flatten_tree(t);
-            find_node(&n, r, |n| n.role() == egui::accesskit::Role::MultilineTextInput).is_some()
-        },
-    )
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::MultilineTextInput
+        })
+        .is_some()
+    })
     .expect("Raw editor did not appear after Ctrl+E");
     let (nodes, root) = flatten_tree(&tree);
-    let raw = find_node(&nodes, root, |n| n.role() == egui::accesskit::Role::MultilineTextInput).expect("raw editor node");
+    let raw = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::MultilineTextInput
+    })
+    .expect("raw editor node");
     let rn = nodes.get(&raw).unwrap();
     let rb = rn.bounds().unwrap();
     eprintln!("[e2e] Raw editor bounds {rb:?}");
@@ -866,17 +1043,30 @@ fn e2e_inspection() {
     let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, rb.y0 as f32 + 20.0);
     c.apply_events(vec![
         egui::Event::PointerMoved(top),
-        egui::Event::PointerButton { pos: top, button: PointerButton::Primary, pressed: true,  modifiers: m },
-        egui::Event::PointerButton { pos: top, button: PointerButton::Primary, pressed: false, modifiers: m },
-    ]).unwrap();
+        egui::Event::PointerButton {
+            pos: top,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        },
+        egui::Event::PointerButton {
+            pos: top,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        },
+    ])
+    .unwrap();
     // Ctrl+End → end of document.
     let m = ctrl_mods(false);
     c.apply_events(vec![
-        key_event(Key::End, true,  m),
+        key_event(Key::End, true, m),
         key_event(Key::End, false, m),
-    ]).unwrap();
+    ])
+    .unwrap();
     let marker2 = format!("RAW-RUST-MRK-{pid}");
-    c.apply_events(vec![egui::Event::Text(format!("\n{marker2}"))]).unwrap();
+    c.apply_events(vec![egui::Event::Text(format!("\n{marker2}"))])
+        .unwrap();
     thread::sleep(Duration::from_millis(80));
     eprintln!("[e2e] Raw-typed {marker2:?}");
 
@@ -884,7 +1074,9 @@ fn e2e_inspection() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let content = fs::read_to_string(&e2e_file).ok().unwrap_or_default();
-        if content.contains(&marker1) && content.contains(&marker2) { break; }
+        if content.contains(&marker1) && content.contains(&marker2) {
+            break;
+        }
         if Instant::now() >= deadline {
             panic!("expected both markers on disk after Raw save; got:\n{content}");
         }
@@ -895,9 +1087,18 @@ fn e2e_inspection() {
 
     // --- final disk assertions
     let final_content = fs::read_to_string(&e2e_file).expect("read final file");
-    assert!(final_content.contains(&marker1), "WYSIWYG marker lost\n{final_content}");
-    assert!(final_content.contains(&check3), "WYSIWYG checklist item lost\n{final_content}");
-    assert!(final_content.contains(&marker2), "Raw marker lost\n{final_content}");
+    assert!(
+        final_content.contains(&marker1),
+        "WYSIWYG marker lost\n{final_content}"
+    );
+    assert!(
+        final_content.contains(&check3),
+        "WYSIWYG checklist item lost\n{final_content}"
+    );
+    assert!(
+        final_content.contains(&marker2),
+        "Raw marker lost\n{final_content}"
+    );
     eprintln!("[e2e] final file:\n---\n{final_content}\n---");
 
     drop(gui);
