@@ -103,9 +103,15 @@ pub enum Align {
 pub enum Inline {
     Text(String),
     Code(String),
-    /// `href` may be a URL, a relative path, or a `wiki:` slug. The renderer
-    /// maps `href` to internal navigation when it matches a known corpus
-    /// page (PLAN-GUI §6.16), otherwise opens in the system browser.
+    /// `href` may be a URL, a relative path, or a `kb:` reference. The
+    /// renderer maps `href` to internal navigation when it resolves to a
+    /// known corpus page (PLAN-GUI §6.16), otherwise opens it in the system
+    /// browser.
+    ///
+    /// `kb:` is this app's internal scheme, written by
+    /// [`rewrite_wikilinks`] for `[[wikilinks]]`: the href body is the
+    /// *original* bracket content verbatim (`target`, `target|label`, or
+    /// `target#Section`), so `flat_text` round-trips it back to `[[…]]`.
     Link {
         href: String,
         label: Vec<Inline>,
@@ -358,16 +364,75 @@ pub fn ws_strip(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Rewrite `[[wikilinks]]` so `pulldown-cmark` turns them into
+/// `Inline::Link` (CommonMark does not natively parse them).
+///
+/// | source        | rewritten to              |
+/// |---------------|---------------------------|
+/// | `[[target]]`  | `[target](kb:target)`    |
+/// | `[[t\|label]]`| `[label](kb:t)`          |
+///
+/// The `kb:` scheme is this app's internal marker (PLAN-GUI §6.16). The
+/// link handler (`block_edit::link_handler`) strips it before resolving via
+/// `kb_core::resolve`. `flat_text` on the resulting link emits the *label*,
+/// matching the existing escape-hatch behavior for `[text](url)` paragraphs
+/// under the WYSIWYG edit path (§8.3).
+///
+/// Matches the *first* un-nested `]]` after an `[[`; a newline ends a
+/// candidate (wikilinks are single-line). A `[[` whose candidate does not
+/// close within the line is emitted verbatim.
+fn rewrite_wikilinks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'[' && i + 1 < n && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < n {
+                if bytes[j] == b']' && bytes[j + 1] == b']' {
+                    closed = true;
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                let inner = &s[i + 2..j];
+                let (target, label) = match inner.find('|') {
+                    Some(p) => (inner[..p].to_string(), inner[p + 1..].to_string()),
+                    None => (inner.to_string(), inner.to_string()),
+                };
+                out.push('[');
+                out.push_str(&label);
+                out.push_str("](kb:");
+                out.push_str(&target);
+                out.push(')');
+                i = j + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch]);
+        i += ch;
+    }
+    out
+}
+
 /// Parse a Markdown string into a `Doc` (the G3 renderer's input).
 ///
 /// Enables GFM extras (tables, strikethrough, task lists). CommonMark is
 /// the base dialect.
 pub fn parse(md: &str) -> Doc {
+    let md = rewrite_wikilinks(md);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(md, opts);
+    let parser = Parser::new_ext(&md, opts);
     let events: Vec<Event> = parser.collect();
 
     let mut doc = Doc::default();
@@ -995,5 +1060,95 @@ mod tests {
         let para = &d.blocks[d.root[0]];
         let r = para.range(body).expect("span");
         assert_eq!(&body[r.clone()], "use `kb_core::frontmatter`;");
+    }
+
+    // ======================================================================
+    // Wikilink pre-pass tests
+    // ======================================================================
+
+    #[test]
+    fn rewrite_wikilinks_bare_target() {
+        let s = "see [[target]] for more";
+        assert_eq!(rewrite_wikilinks(s), "see [target](kb:target) for more");
+    }
+
+    #[test]
+    fn rewrite_wikilinks_pipe_label() {
+        let s = "see [[the-target|the label]] for more";
+        assert_eq!(rewrite_wikilinks(s), "see [the label](kb:the-target) for more");
+    }
+
+    #[test]
+    fn rewrite_wikilinks_multiple() {
+        let s = "a [[one]] b [[two]] c [[three]]";
+        assert_eq!(
+            rewrite_wikilinks(s),
+            "a [one](kb:one) b [two](kb:two) c [three](kb:three)"
+        );
+    }
+
+    #[test]
+    fn rewrite_wikilinks_unterminated_is_verbatim() {
+        let s = "oops [[unfinished";
+        assert_eq!(rewrite_wikilinks(s), "oops [[unfinished");
+    }
+
+    #[test]
+    fn rewrite_wikilinks_newline_breaks_candidate() {
+        let s = "line 1 [[a\nline 2]] b";
+        // The `]]` on line 2 is not paired with the `[[` on line 1: the
+        // candidate ends at the newline and is emitted verbatim.
+        assert_eq!(rewrite_wikilinks(s), "line 1 [[a\nline 2]] b");
+    }
+
+    #[test]
+    fn rewrite_wikilinks_leaves_regular_links() {
+        let s = "[a](https://x) and [[w]]";
+        assert_eq!(rewrite_wikilinks(s), "[a](https://x) and [w](kb:w)");
+    }
+
+    #[test]
+    fn parse_bare_wikilink_becomes_kb_link() {
+        let d = parse("see [[target]]");
+        assert_eq!(d.root.len(), 1);
+        match &d.blocks[d.root[0]] {
+            Block::Paragraph { inlines } => {
+                let links: Vec<_> = inlines
+                    .iter()
+                    .filter(|i| matches!(i, Inline::Link { .. }))
+                    .collect();
+                assert_eq!(links.len(), 1, "links: {inlines:?}");
+                match &links[0] {
+                    Inline::Link { href, label } => {
+                        assert_eq!(href, "kb:target");
+                        assert!(flat_text(label).contains("target"));
+                    }
+                    other => panic!("expected Link, got {other:?}"),
+                }
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_pipe_wikilink_uses_label() {
+        let d = parse("see [[the-target|the label]]");
+        assert_eq!(d.root.len(), 1);
+        match &d.blocks[d.root[0]] {
+            Block::Paragraph { inlines } => {
+                let link = inlines
+                    .iter()
+                    .find_map(|i| match i {
+                        Inline::Link { href, label } => {
+                            Some((href.clone(), flat_text(label)))
+                        }
+                        _ => None,
+                    })
+                    .expect("a link");
+                assert_eq!(link.0, "kb:the-target");
+                assert_eq!(link.1, "the label");
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
     }
 }

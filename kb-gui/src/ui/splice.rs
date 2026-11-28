@@ -32,11 +32,18 @@ pub enum BlockKind {
     },
     /// A simple (tight, single-line, marker-only) list. `plain_text` is the
     /// item texts joined by `\n`; re-serialization re-applies `marker` to
-    /// every line. `ordered` lists re-number from `start`.
+    /// every line. `ordered` lists re-number from `start`. `tasks` carries,
+    /// per item, the task-list checkbox state (BUG 2): if the vector is empty
+    /// the list is a plain (non-task) list; otherwise it is a *checklist* and
+    /// each line is re-emitted as `- [ ] /- [x] text` using the corresponding
+    /// `tasks` entry (a plain `bullet_char` for items whose `tasks` entry is
+    /// `false`). The field is empty for non-task lists so a plain list's
+    /// serialization is byte-identical to the pre-checklist behaviour.
     List {
         ordered: bool,
         start: u64,
         bullet_char: char,
+        tasks: Vec<bool>,
     },
 }
 
@@ -116,14 +123,15 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
 /// For a top-level `Block::List` at `list_idx` in `doc`, resolve the
 /// `(kind, plain_text, range)` needed to splice it back as one splicable
 /// multi-line block — but *only* when it is a **simple tight list**: every
-/// item is a single source line (no block children), no item is a task item,
-/// the items are a contiguous run, and all markers are the same kind (all
-/// bullet or all ordered).
+/// item is a single source line (no block children), the items are a
+/// contiguous run, and all markers are the same kind (all bullet or all
+/// ordered). Task items are accepted (BUG 2): their checkbox state is carried
+/// per item in `BlockKind::List.tasks` so a checklist round-trips verbatim.
 ///
 /// Returns `None` (the caller renders the list read-only) otherwise. Loose
-/// (paragraph-per-item), task lists, lists with nested blocks or code blocks,
-/// and lists interleaved with other blocks are all out of scope for in-line
-/// WYSIWYG editing and remain in the read-only fallback.
+/// (paragraph-per-item) lists, lists with nested blocks or code blocks, and
+/// lists interleaved with other blocks are out of scope for in-line WYSIWYG
+/// editing and remain in the read-only fallback.
 pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<BlockEdit> {
     let (ordered, start, items) = match &doc.blocks[list_idx] {
         Block::List {
@@ -136,17 +144,24 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
     if items.is_empty() {
         return None;
     }
-    // Constraint: each item is a single-line, non-task entry. Collect the
-    // item plain texts (already marker-stripped) for a content match against
-    // the source.
+    // Constraint: each item is a single-line, checkbox-optional entry.
+    // Collect the item plain texts (already marker-stripped) for a content
+    // match against the source, and the per-item task state (BUG 2) so a
+    // checklist round-trips verbatim.
     let mut texts: Vec<String> = Vec::with_capacity(items.len());
+    let mut tasks: Vec<bool> = Vec::with_capacity(items.len());
+    let mut any_task = false;
     for &i in &items {
         match &doc.blocks[i] {
-            Block::ListItem {
-                task: None,
-                inlines,
-                children,
-            } if children.is_empty() => texts.push(flat_text(inlines)),
+            Block::ListItem { task, inlines, children } if children.is_empty() => {
+                texts.push(flat_text(inlines));
+                if let Some(state) = task {
+                    tasks.push(*state);
+                    any_task = true;
+                } else {
+                    tasks.push(false);
+                }
+            }
             _ => return None,
         }
     }
@@ -206,12 +221,97 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
                 ordered,
                 start,
                 bullet_char: bullet,
+                tasks: if any_task { tasks } else { Vec::new() },
             },
             plain_text: plain,
             body_range: range,
         });
     }
     None
+}
+
+/// BUG 3 (Enter = new block): the heading / paragraph edit field is a
+/// *multiline* `TextEdit`, so an Enter inserts a `\n` into the field and the
+/// whole field text (`before` + `\n` + `after`) is committed. This function
+/// turns that into a document edit: the current block keeps the *before* part
+/// and the *after* part becomes a NEW paragraph immediately after it.
+///
+/// Returns the re-spliced body. The branch decides whether a fresh block is
+/// *inserted* or the commit is a no-op re-serialize:
+/// - `next_is_empty_para == true` **and** `rest` is empty (a *bare* Enter):
+///   the existing trailing empty paragraph serves as the focus target — the
+///   current block just re-serializes to `first`, no new block is inserted.
+/// - Otherwise (content before AND after the Enter, or no trailing empty
+///   paragraph): a fresh paragraph (possibly empty, for a bare Enter without
+///   a trailing empty counterpart) is inserted right after the current block.
+///
+/// The caller gates the write on `new_body == body` (identity round-trip: a
+/// bare Enter on an unchanged block with an existing trailing empty paragraph
+/// leaves the body byte-identical) and decides the focus-repoint strategy
+/// independently (repoint iff `rest` was non-empty — see `commit_block`).
+pub fn split_paragraph(
+    body: &str,
+    edit: &BlockEdit,
+    first_line: &str,
+    rest: &str,
+    next_is_empty_para: bool,
+) -> String {
+    let first = first_line.trim_end().to_string();
+    let rest_nonempty = !rest.trim().is_empty();
+
+    // Branch A (bare Enter + a trailing empty paragraph is already present):
+    // there is no after-text to insert, and the existing empty paragraph can
+    // serve as the repointed focus — no new block is inserted. The current
+    // block just re-serializes to `first`.
+    //
+    // NOTE: Branch A MUST be gated on `rest` being empty. When the user typed
+    // content *after* the Enter (rest non-empty), that content must be
+    // carried into a NEW paragraph (Branch B), not silently dropped.
+    if next_is_empty_para && !rest_nonempty {
+        let mut e = edit.clone();
+        e.plain_text = first.clone();
+        let new_body = splice(body, &e);
+        return new_body;
+    }
+
+    // Branch B: insert a fresh paragraph (possibly empty for a bare Enter)
+    // immediately after the current block's source range. We splice at byte
+    // offsets so the layout depends on whether the consumed span (`body[range]`)
+    // carried its own trailing `\n`. Two blocks need exactly one blank line
+    // between them: `[before] \n \n [after]`. When the span carried a trailing
+    // `\n`, that byte *replaces* its role in the suffix, so we still need to
+    // add the blank separator; when the span did NOT, the separator is the
+    // first `\n` we add.
+    //
+    // Layout (both cases):
+    //   [prefix] [before] \n \n [after] [\n-if-span-trailing-nl] [suffix]
+    // Where `[suffix]` is `body[range.end..]` and begins either at the
+    // paragraph's own trailing blank line (span had no trailing \n) or at
+    // the *next* line (span carried its own trailing \n).
+    let before_md = serialize_block(&edit.kind, &first);
+    let after_md = if rest.trim().is_empty() {
+        String::new()
+    } else {
+        serialize_block(&BlockKind::Paragraph, rest)
+    };
+    let span = &body[edit.body_range.clone()];
+    let had_trailing_nl = span.ends_with('\n');
+    let mut new_body = String::with_capacity(body.len() + after_md.len() + 6);
+    new_body.push_str(&body[..edit.body_range.start]);
+    new_body.push_str(&before_md);
+    new_body.push('\n'); // terminates the before-block's last line
+    new_body.push('\n'); // the blank-line separator (keeps the two blocks
+                         // distinct in the IR; this blank line is what the
+                         // parser picks up as the new empty paragraph on a
+                         // bare Enter)
+    new_body.push_str(&after_md);
+    if had_trailing_nl {
+        new_body.push('\n'); // restore the span's own trailing terminator
+        // so the suffix (which begins at the NEXT line after the span)
+        // still reads as a separate block.
+    }
+    new_body.push_str(&body[edit.body_range.end..]);
+    new_body
 }
 
 /// Rebuild a block's Markdown from its kind and plain content. The result ends
@@ -242,6 +342,7 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
             ordered,
             start,
             bullet_char,
+            tasks,
         } => {
             // Empty lines are *not* re-marked as empty list items (a user
             // accidentally pressing Enter twice in the middle of a list would
@@ -253,17 +354,32 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
                 .map(|l| l.trim_end())
                 .filter(|l| !l.trim().is_empty())
                 .collect();
+            // BUG 2: `tasks` non-empty → checklist. Each non-empty line gets
+            // the checkbox prefix from the per-item state, defaulting to
+            // unchecked (`false`) for lines added beyond the original item
+            // count. `tasks` empty → plain list, byte-identical to the
+            // pre-checklist serialization.
+            let is_task = !tasks.is_empty();
+            let boxed = |k: usize| -> String {
+                if is_task {
+                    let x = if tasks.get(k).copied().unwrap_or(false) { 'x' } else { ' ' };
+                    format!(" [{x}]")
+                } else {
+                    String::new()
+                }
+            };
             if *ordered {
                 lines
                     .iter()
                     .enumerate()
-                    .map(|(k, l)| format!("{}. {}", start + k as u64, l))
+                    .map(|(k, l)| format!("{}.{} {}", start + k as u64, boxed(k), l))
                     .collect::<Vec<_>>()
                     .join("\n")
             } else {
                 lines
                     .iter()
-                    .map(|l| format!("{bullet_char} {l}"))
+                    .enumerate()
+                    .map(|(k, l)| format!("{bullet_char}{} {}", boxed(k), l))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
@@ -343,6 +459,70 @@ mod tests {
             out,
             "# T\n\nA plain paragraph that mentions code and bold.\n\nend"
         );
+    }
+
+    /// Resolve a paragraph's splicable entry (the only one in the body) for
+    /// the `split_paragraph` tests below.
+    fn para_in(body: &str) -> BlockEdit {
+        let doc = parse(body);
+        splicible_root_blocks(&doc, body)
+            .into_iter()
+            .find(|e| matches!(e.kind, BlockKind::Paragraph))
+            .expect("a paragraph")
+    }
+
+    /// BUG 3: a bare Enter (unchanged before-part, blank after-part) where an
+    /// existing trailing empty paragraph already serves as the target — the
+    /// body must be byte-identical (no duplicate inserted); the caller decides
+    /// the focus-repoint independently.
+    #[test]
+    fn split_paragraph_bare_enter_identity_repoints() {
+        let body = "# T\n\nhello world\n\nend";
+        let edit = para_in(body);
+        let out = split_paragraph(body, &edit, "hello world", "", true);
+        assert_eq!(out, body, "body must be byte-identical (no duplicate)");
+    }
+
+    /// BUG 3 (regression for the identity-branch over-broaden): when the
+    /// before-part is *unchanged* (`first == the block's current plain text`)
+    /// but the after-part is non-empty, the split MUST still create the new
+    /// block. Without the `rest.trim().is_empty()` guard this collapses into a
+    /// plain edit and the new block is silently dropped.
+    #[test]
+    fn split_paragraph_unchanged_first_nonempty_rest_splits() {
+        let body = "# T\n\nhello world\n\nend";
+        let edit = para_in(body);
+        // `first` == the block's own text, but `rest` carries new content.
+        let out = split_paragraph(body, &edit, "hello world", "typed after enter", false);
+        // The block keeps `first`, the after-part is a new paragraph after it.
+        assert_eq!(out, "# T\n\nhello world\n\ntyped after enter\n\nend");
+    }
+
+    /// BUG 3: a changed before-part + a non-empty after-part splits; the block
+    /// holds the before-text and the after-text becomes a new block.
+    #[test]
+    fn split_paragraph_general_split() {
+        let body = "# T\n\nhello world\n\nend";
+        let edit = para_in(body);
+        let out = split_paragraph(body, &edit, "hello", "the rest", false);
+        assert_eq!(out, "# T\n\nhello\n\nthe rest\n\nend");
+    }
+
+    /// BUG 3: when the following splicable block is *already* an empty
+    /// paragraph (a freshly created page), a bare Enter does NOT create a
+    /// duplicate — the body is unchanged (no insertion).
+    #[test]
+    fn split_paragraph_empty_following_para_needs_no_duplicate() {
+        // The heading is followed by a blank line = an empty paragraph block.
+        let body = "# T\n\n";
+        let doc = parse(body);
+        let heading = splicible_root_blocks(&doc, body)
+            .into_iter()
+            .find(|e| matches!(e.kind, BlockKind::Heading(1)))
+            .expect("an h1");
+        let out = split_paragraph(body, &heading, "T", "", true);
+        // No duplicate: the body is unchanged (just the heading, still `T`).
+        assert_eq!(out, "# T\n\n");
     }
 
     /// §8.6 identity round-trip, indented (non-fenced) code block.
@@ -550,21 +730,59 @@ mod tests {
         assert_eq!(list.plain_text, "a link\nplain");
     }
 
-    /// A *task* list is not simple (the `task` field is `Some` on the items):
-    /// the span resolver must leave it to the read-only fallback (no splicable
-    /// entry for the list, but the surrounding blocks can still splice).
+    /// §8.6 identity round-trip (BUG 2): a *task* list (checklist) is
+    /// splicable — items with `task: Some` are accepted. Splicing it back with
+    /// its own content must reproduce the body byte-for-byte, including the
+    /// `- [ ]` / `- [x]` checkbox prefixes.
     #[test]
-    fn task_lists_are_not_splicable() {
-        let body = "# T\n\n- [ ] todo\n- [x] done";
+    fn task_lists_roundtrip() {
+        let body = "# T\n\n- [ ] todo\n- [x] done\n\nend";
         let doc = parse(body);
-        let edits = splicible_root_blocks(&doc, body);
-        assert!(edits
-            .iter()
-            .all(|e| !matches!(&e.kind, BlockKind::List { .. })));
-        // The heading is still splicable.
-        assert!(edits
-            .iter()
-            .any(|e| matches!(&e.kind, BlockKind::Heading(1))));
+        let list = splicible_root_blocks(&doc, body)
+            .into_iter()
+            .find(|e| matches!(&e.kind, BlockKind::List { .. }))
+            .expect("a splicable checklist");
+        // The checkbox markers are hidden in the plain text, but the states
+        // are carried so the round-trip is faithful.
+        assert_eq!(list.plain_text, "todo\ndone");
+        assert_eq!(splice(body, &list), body);
+    }
+
+    /// BUG 2: serializing a checklist edit that *toggles* an item (and adds a
+    /// new unchecked one) re-emits the checkbox on every line using the
+    /// per-item state.
+    #[test]
+    fn checklist_serializes_checkbox_per_item() {
+        let kind = BlockKind::List {
+            ordered: false,
+            start: 1,
+            bullet_char: '-',
+            tasks: vec![false, true, false],
+        };
+        assert_eq!(
+            serialize_block(&kind, "todo\ndone\nthird"),
+            "- [ ] todo\n- [x] done\n- [ ] third"
+        );
+        // Ordered checklists carry the checkbox too.
+        let ordered = BlockKind::List {
+            ordered: true,
+            start: 1,
+            bullet_char: ' ',
+            tasks: vec![false, true],
+        };
+        assert_eq!(
+            serialize_block(&ordered, "one\ntwo"),
+            "1. [ ] one\n2. [x] two"
+        );
+        // A *plain* list (empty `tasks`) serializes with no checkbox — the
+        // pre-checklist behaviour is unchanged.
+        let plain = BlockKind::List {
+            ordered: false,
+            start: 1,
+            bullet_char: '-',
+            tasks: Vec::new(),
+        };
+        assert_eq!(serialize_block(&plain, "a\nb"), "- a\n- b");
     }
 
     /// A *loose* list (a paragraph per item, with a blank line between items)
@@ -589,6 +807,7 @@ mod tests {
                     ordered: false,
                     start: 1,
                     bullet_char: '-',
+                    tasks: Vec::new(),
                 },
                 "",
             ),
@@ -600,6 +819,7 @@ mod tests {
                     ordered: true,
                     start: 2,
                     bullet_char: ' ',
+                    tasks: Vec::new(),
                 },
                 "",
             ),

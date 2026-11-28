@@ -551,6 +551,12 @@ pub struct AppState {
     /// switches it to edit mode; clicking a different block switches the
     /// focus. Resets to `None` on page switch.
     pub wysiwyg_editing: Option<usize>,
+    /// WYSIWYG (BUG 3): bumped after every split-on-Enter so the `TextEdit`s'
+    /// `id_salt` — and therefore their egui-backed text buffers — are reset for
+    /// the next frame. Without this, the stale single-field buffer would
+    /// re-insert the `\n` we just consumed (the `split_paragraph` path in
+    /// `block_edit::commit_block`). `0` at startup.
+    pub wysiwyg_split_gen: usize,
     /// The Settings modal (PLAN-GUI §6.12) is open. Toggled via the ☰
     /// menu, the `Manage collections` rail action, or `Cmd/Ctrl+,`.
     pub settings_open: bool,
@@ -626,6 +632,7 @@ impl AppState {
             save_status: crate::data::SaveStatus::default(),
             inspector: InspectorState::default(),
             wysiwyg_editing: None,
+            wysiwyg_split_gen: 0,
             settings_open: false,
             settings_tab: SettingsTab::default(),
             settings_roots: None,
