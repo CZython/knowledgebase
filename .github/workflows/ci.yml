@@ -46,7 +46,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Stage 4 — test
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          # All-on corner for the completion tree: `completions` is NOT in
+          # kb-hardened's defaults (defaults = mcp-writes, mcp-hidden), so
+          # workspace-default tests would never compile `completion_tree()`
+          # or the `#[cfg(feature = "mcp")]` branch of the pruning test.
+          cargo test -p kb-hardened --features mcp,mcp-writes,mcp-hidden,completions completion_tests
 
       - name: Stage 7 — dep tree check (hardened is TUI-free)
         run: |
