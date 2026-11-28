@@ -46,3 +46,11 @@ dirs            = { workspace = true }
 serde           = { workspace = true }
 toml            = { workspace = true }
 egui_inspection = { version = "0.37", features = ["png", "plugin"] }
+
+# Integration test (kb-gui/tests/e2e_inspection.rs) — a live e2e that drives
+# the GUI over the `egui_inspection` TCP wire protocol and asserts on disk
+# state. `egui_inspection` (already a regular dep) provides the protocol
+# types + framing helpers; `tempfile` gives the test a throwaway DB +
+# corpus dir.
+[dev-dependencies]
+tempfile = "3"

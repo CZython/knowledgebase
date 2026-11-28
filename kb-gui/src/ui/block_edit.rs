@@ -11,6 +11,18 @@
 //! commit-on-keystroke via `splice`; clicking a different block switches
 //! the edit target. Non-splicable blocks always render read-only.
 //!
+//! **Enter = new block** (BUG 3). Headings render as a *multiline*
+//! `TextEdit` (the `singleline` field's Enter loses focus, which breaks the
+//! split flow). A newline in the committed text splits the block:
+//! - Heading `Title` + `\n` + `body` → the current heading becomes
+//!   `Title`, and a NEW paragraph (containing `body`) is created right
+//!   after. If the following splicable block is already an empty paragraph,
+//!   the split just moves the focus to that existing block — no duplicate.
+//! - Paragraphs split the same way (the before-part stays the paragraph,
+//!   the after-part becomes a new paragraph).
+//! - Lists / code keep the `\n` = new-item / new-line semantics the
+//!   `multiline` field already gives (a list item per line, code lines).
+//!
 //! Splicing only the smallest span keeps every other byte byte-identical
 //! (§8.6 span isolation). The frontmatter prefix is re-attached on commit.
 
@@ -19,7 +31,7 @@ use eframe::egui::Key;
 
 use super::md;
 use super::render;
-use super::splice::{splice, splicible_root_blocks, BlockEdit};
+use super::splice::{splice, splicible_root_blocks, split_paragraph, BlockEdit, BlockKind};
 use crate::app::App;
 use crate::state::OpenPageState;
 
@@ -78,7 +90,8 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     if edits.is_empty() {
         // Nothing splicable (a list-only / quote-only document, etc.) — fall
         // back to the read-only renderer for the whole body.
-        render::paint_doc(ui, &doc);
+        let mut handler = link_handler(app);
+        render::paint_doc_with(ui, &doc, &mut handler);
         return;
     }
 
@@ -92,6 +105,14 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     //
     // `edits` preserves document order over the splicable subset, so a
     // running counter tracks which splicable-subset position we're on.
+    //
+    // `wysiwyg_editing` is snapshotted ONCE at the top of the paint pass. The
+    // commit path may update it mid-loop (a split repoints focus to `pos + 1`),
+    // but we must NOT re-read it per-iteration: doing so would paint *two*
+    // edit-mode fields in the same frame (the old block, painted before the
+    // commit, plus the repointed block, painted after it). Snapshotting keeps
+    // exactly one active edit field per frame; the repointed block takes over
+    // on the *next* frame (and grabs focus there — see `paint_widget`).
     let editing = app.state().wysiwyg_editing;
     let mut splicable_pos: usize = 0;
     for &idx in &doc.root {
@@ -111,11 +132,13 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             _ => false,
         };
         if !splicable {
-            render::paint_single(ui, &doc, idx);
+            let mut handler = link_handler(app);
+            render::paint_single_with(ui, &doc, idx, &mut handler);
             continue;
         }
         let Some(edit) = edits.get(splicable_pos) else {
-            render::paint_single(ui, &doc, idx);
+            let mut handler = link_handler(app);
+            render::paint_single_with(ui, &doc, idx, &mut handler);
             splicable_pos += 1;
             continue;
         };
@@ -125,9 +148,17 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             // to read mode (a common affordance for WYSIWYG editors).
             let pre_text = edit.plain_text.clone();
             let mut text = pre_text.clone();
-            paint_widget(ui, &mut text, edit);
+            // BUG 3: the field's `id_salt` folds in `wysiwyg_split_gen`, which
+            // the commit path bumps on a split. Because the document reflows
+            // after a split, the *next* frame's `TextEdit` carries a fresh
+            // `id` → egui hands it a brand-new (empty) buffer, so the `\n` we
+            // just consumed out of the field is not re-inserted on the next
+            // keypress. Without this, the stale single-field buffer would
+            // re-feed the consumed newline.
+            let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
+            paint_widget(ui, salt, &mut text, edit);
             if text != pre_text {
-                commit(app, &prefix, &md_body, edit, &text);
+                commit_block(app, &prefix, &md_body, &edits, splicable_pos - 1, edit, &text);
             }
             if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 app.state_mut().wysiwyg_editing = None;
@@ -151,7 +182,10 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             // click is routed to **it** (not to the labels, which don't sense
             // click at all). This is the same mechanism `Button` uses (its
             // `id` is registered with `Sense::click` at button-paint time).
-            let inner = ui.scope(|ui| render::paint_single(ui, &doc, idx));
+            let inner = {
+                let mut handler = link_handler(app);
+                ui.scope(|ui| render::paint_single_with(ui, &doc, idx, &mut handler))
+            };
             let block_rect = inner.response.rect;
             let click_id = ui.make_persistent_id(("block_edit_read", idx));
             let clickable = ui.interact(block_rect, click_id, egui::Sense::click());
@@ -162,6 +196,33 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
                 app.state_mut().wysiwyg_editing = Some(splicable_pos - 1);
             }
         }
+    }
+}
+
+/// Build the link-click handler for a paint pass: a link whose href resolves
+/// (per `kb_core::resolve`) to a *unique* corpus page opens that page via
+/// `App::open_page` and returns `true`; any other outcome (a candidate list,
+/// no match, or a non-corpus URL) returns `false` so the renderer falls back
+/// to the system browser.
+fn link_handler(app: &mut App) -> impl FnMut(&str) -> bool + '_ {
+    let pages = app.corpus();
+    move |href: &str| -> bool {
+        let (query, _section) = match href.find('#') {
+            Some(p) => (&href[..p], &href[p + 1..]),
+            None => (href, ""),
+        };
+        // Relative / absolute path refs (PLAN-GUI §6.16 stage 3) — strip a
+        // leading `kb:` scheme if one was used. The resolution cascade handles
+        // both forms (it compares against the stored `abs_path` / `rel_path`).
+        let query = query.strip_prefix("kb:").unwrap_or(query);
+        let resolution = kb_core::resolve::resolve(query, &pages);
+        let Some(target) = resolution.as_unique() else {
+            return false;
+        };
+        // Section tail (`#…`): open the page; scrolling to the section is a
+        // follow-up (§6.16 "jump to section" TODO).
+        app.open_page(target);
+        true
     }
 }
 
@@ -188,20 +249,31 @@ fn split_frontmatter(body: &str) -> (String, String) {
 /// available width (the parent `ui.vertical` scope in `preview::paint`
 /// provides the finite width allocation). egui mutates `text` in place on
 /// user input.
-fn paint_widget(ui: &mut egui::Ui, text: &mut String, edit: &BlockEdit) {
+fn paint_widget(
+    ui: &mut egui::Ui,
+    salt: (usize, usize),
+    text: &mut String,
+    edit: &BlockEdit,
+) {
     match &edit.kind {
         super::splice::BlockKind::Heading(level) => {
+            // BUG 3: headings render *multiline* so Enter inserts a `\n`
+            // (and the commit path splits the block) instead of losing focus
+            // the way a singleline field's Enter does.
             ui.add(
-                egui::TextEdit::singleline(text)
+                egui::TextEdit::multiline(text)
+                    .id_salt(salt)
                     .font(egui::FontId::proportional(heading_size(*level)))
                     .hint_text("heading")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1),
             );
             ui.add_space(8.0);
         }
         super::splice::BlockKind::Paragraph => {
             ui.add(
                 egui::TextEdit::multiline(text)
+                    .id_salt(salt)
                     .hint_text("paragraph")
                     .desired_width(f32::INFINITY)
                     .desired_rows(1),
@@ -216,6 +288,7 @@ fn paint_widget(ui: &mut egui::Ui, text: &mut String, edit: &BlockEdit) {
             }
             ui.add(
                 egui::TextEdit::multiline(text)
+                    .id_salt(salt)
                     .code_editor()
                     .hint_text("code")
                     .desired_width(f32::INFINITY)
@@ -230,6 +303,7 @@ fn paint_widget(ui: &mut egui::Ui, text: &mut String, edit: &BlockEdit) {
             // both for free (PLAN-GUI §8 WYSIWYG list editing).
             ui.add(
                 egui::TextEdit::multiline(text)
+                    .id_salt(salt)
                     .hint_text("list item, one per line — Enter for a new item")
                     .desired_width(f32::INFINITY)
                     .desired_rows(1),
@@ -253,6 +327,82 @@ fn commit(app: &mut App, prefix: &str, md_body: &str, edit: &BlockEdit, new_text
     let new_body = format!("{prefix}{new_md_body}");
     if let Some(slot) = app.state_mut().open_page.as_mut() {
         slot.body = Some(new_body);
+    }
+    app.mark_unsaved();
+}
+
+/// BUG 3 (Enter = new block): commit a heading / paragraph edit, honouring a
+/// newline in the text.
+///
+/// For `Heading` / `Paragraph` blocks, a `\n` in the committed text means the
+/// user pressed Enter at the caret: split at the first newline so the *before*
+/// part stays the current block and the *after* part becomes a NEW paragraph
+/// right after it (or the existing trailing empty paragraph, re-focused, if one
+/// is already present — `next_is_empty_para`). The split bumps
+/// `wysiwyg_split_gen` so the `TextEdit`s' `id_salt` (and therefore their
+/// egui-backed text buffers) are reset for the next frame — otherwise the
+/// stale single-field buffer would re-insert the `\n` we just consumed.
+///
+/// `Code` / `List` blocks keep the "newline = new line / new item" semantics
+/// their multiline field already gives; they commit as a plain re-splice.
+fn commit_block(
+    app: &mut App,
+    prefix: &str,
+    md_body: &str,
+    edits: &[BlockEdit],
+    pos: usize,
+    edit: &BlockEdit,
+    new_text: &str,
+) {
+    if !matches!(
+        edit.kind,
+        BlockKind::Heading(_) | BlockKind::Paragraph
+    ) || !new_text.contains('\n')
+    {
+        // No newline (or a kind that treats newlines as intra-block): plain edit.
+        commit(app, prefix, md_body, edit, new_text);
+        return;
+    }
+
+    // The text contains a newline: split at the first one.
+    let (first_line, rest) = match new_text.find('\n') {
+        Some(i) => (new_text[..i].to_string(), new_text[i + 1..].to_string()),
+        None => (new_text.to_string(), String::new()),
+    };
+
+    // Is the *next* splicable paragraph (next Paragraph in `edits` order,
+    // which follows the current block's source range) already an empty
+    // paragraph? That's the "already an empty block after the heading" case
+    // (typical of a freshly created page): focus *it* instead of inserting a
+    // duplicate.
+    let next_is_empty_para = edits
+        .iter()
+        .skip(pos + 1)
+        .find(|n| matches!(n.kind, BlockKind::Paragraph))
+        .map(|n| n.plain_text.trim().is_empty())
+        .unwrap_or(false);
+
+    let new_body = split_paragraph(md_body, edit, &first_line, &rest, next_is_empty_para);
+
+    // Repoint the edit target and reset the `TextEdit`'s `id_salt` bump
+    // *before* the identity check. A real split (rest non-empty) creates a
+    // new splicable paragraph at `pos + 1`; repoint focus to it. A bare Enter
+    // (rest empty) is a no-op (block unchanged) and keeps focus in the same
+    // field — the user can keep editing without a fresh-paragraph surprise.
+    if !rest.trim().is_empty() {
+        app.state_mut().wysiwyg_editing = Some(pos + 1);
+    }
+    // `split_gen` is bumped unconditionally (a bare Enter must also clear the
+    // stale `\n` from the field buffer, and a content split needs the id_salt
+    // reset so the new-paragraph field is a FRESH widget with a clean buffer).
+    let st = app.state_mut();
+    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+
+    if new_body == *md_body {
+        return; // identity round-trip: no effective change to the body.
+    }
+    if let Some(slot) = app.state_mut().open_page.as_mut() {
+        slot.body = Some(format!("{prefix}{new_body}"));
     }
     app.mark_unsaved();
 }

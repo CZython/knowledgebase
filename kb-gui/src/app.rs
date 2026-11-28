@@ -44,6 +44,29 @@ pub struct App {
     max_frames: u32,
     /// The frame counter for the `max_frames` quit.
     frames: u32,
+    /// The most recent Home-fired `Cmd::Search` query, if the result has
+    /// not arrived yet (`Some(q)` = in flight; `None` = idle). The worker
+    /// is a single thread that handles one `Cmd::Search` at a time, so
+    /// at most one Home query is in flight at any moment.
+    ///
+    /// Two invariants that make this a single `Option<String>` enough for
+    /// correct live-search (no `Instant` debounce needed: the worker is
+    /// sequential and `q_match` in the fold discards stale results):
+    ///
+    /// 1. **`App::tick_home_search`** never dispatches when
+    ///    `home_search_in_flight == Some(current_home_text)` — the current
+    ///    query is already running. (If it differs from the current text,
+    ///    the in-flight query is stale and we supersede it.)
+    ///
+    /// 2. **`App::fold_event`** for `Evt::SearchResults` only auto-opens a
+    ///    single-row result when `home_search_in_flight == Some(query)` —
+    ///    i.e. the result was the last query the user typed. (A *stale*
+    ///    result — the user has already typed past it — is stored in
+    ///    `state.search.rows` but does *not* open.)
+    ///
+    /// Both invariants read only the `String`, so there is no clock to
+    /// race and no `Duration` to tune.
+    home_search_in_flight: Option<String>,
 }
 
 impl App {
@@ -62,6 +85,7 @@ impl App {
             last_warn: None,
             max_frames: 0,
             frames: 0,
+            home_search_in_flight: None,
         }
     }
 
@@ -186,9 +210,97 @@ impl App {
         &mut self.state
     }
 
+    /// The corpus rows projected to the shape `kb_core::resolve` expects
+    /// (PLAN-GUI §6.16 "internal link navigation"): one `Page` per `PageRow`,
+    /// with `slug` sourced from `PageRow.title` (which is the slug per
+    /// `kb-db/src/index.rs:281`) and `uuid` as `Option<String>`.
+    pub fn corpus(&self) -> Vec<kb_core::resolve::Page> {
+        self.state
+            .pages
+            .iter()
+            .map(|p| kb_core::resolve::Page {
+                abs_path: p.abs_path.clone(),
+                slug: p.title.clone().unwrap_or_default(),
+                typ: p.type_.clone(),
+                rel_path: p.rel_path.clone(),
+                body: String::new(),
+                uuid: if p.uuid.is_empty() { None } else { Some(p.uuid.clone()) },
+            })
+            .collect()
+    }
+
     /// The immutable render state.
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    /// The Home screen's live-search dispatch. Called **every frame** from
+    /// `eframe::App::ui` (cheap when idle).
+    ///
+    /// `home_search_in_flight: Option<String>` is the single state:
+    /// `Some(q)` = a `Cmd::Search` for query `q` is in flight; `None` =
+    /// idle. The worker is a single thread that processes one command at
+    /// a time, so:
+    ///
+    /// - **Not on Home** → clear any stale `Some(q)` (a result from before
+    ///   we left Home is stale from the user's view; a later Home visit
+    ///   re-fires fresh).
+    /// - **Idle + non-empty Home text** → dispatch and remember the query.
+    /// - **In flight + same text** → wait (we already have the answer
+    ///   running; re-dispatching would just queue a redundant SQL).
+    /// - **In flight + different text** → *cancel* the old (we know its
+    ///   result is going to arrive and the fold will consume it; the next
+    ///   keystroke's tick will re-fire if the text has changed again) and
+    ///   dispatch the new query. We do this instead of suppressing because
+    ///   the user is actively typing and the *latest* query is the one
+    ///   they care about; the older result is harmless when it lands
+    ///   (the fold stores it and the next tick supersedes it).
+    ///
+    /// The "single result → auto-open" rule lives in the `Evt::SearchResults`
+    /// fold (see `App::fold_event`), so a unit test of that fold exercises
+    /// it without spawning a worker.
+    pub fn tick_home_search(&mut self, _ui: &egui::Ui) {
+        let st = self.state();
+        let on_home = st.selected_page.is_none()
+            && st.launch.is_home()
+            && matches!(&st.phase, crate::state::Phase::Ready);
+        if !on_home {
+            if self.home_search_in_flight.is_some() {
+                self.home_search_in_flight = None;
+            }
+            return;
+        }
+        // The Home text field is bound to `state.search.query`. (We don't
+        // have a second field for Home specifically — the same query state is
+        // used by the Cmd+K overlay, and the Home dispatch below is the one
+        // that turns it into a live search.)
+        let home_text = st.search.query.trim();
+        if home_text.is_empty() {
+            // No query: drop any in-flight stale (the rows stay rendered but
+            // we're not "actively searching" for anything).
+            self.home_search_in_flight = None;
+            return;
+        }
+        // Already in flight for exactly this text → SQL is running, wait.
+        if self.home_search_in_flight.as_deref() == Some(home_text) {
+            return;
+        }
+        // In flight for a *stale* query (or idle) → dispatch the current
+        // text. The worker is sequential; the stale result will arrive and
+        // the `q_match` check in the fold will not act on it.
+        let query = home_text.to_string();
+        self.home_search_in_flight = Some(query.clone());
+        if let Some(worker) = &self.worker {
+            // Unscoped Home search (Home is the global surface; rail scope
+            // does not apply here). Worker does the SQL off-thread.
+            worker.send(data::Cmd::Search {
+                query,
+                scope: None,
+            });
+        } else {
+            // Worker not up yet (frame 0). Reset; a later tick will fire.
+            self.home_search_in_flight = None;
+        }
     }
 
     /// The worker handle (for the Welcome/Home "Add root" / "Open file"
@@ -200,6 +312,14 @@ impl App {
     /// The most recent non-fatal worker warning (for the status bar).
     pub fn last_warning(&self) -> &Option<String> {
         &self.last_warn
+    }
+
+    /// The Home screen's in-flight `Cmd::Search` query, if any. `Some(q)`
+    /// means a search for `q` has been dispatched and is awaiting its
+    /// result — the Home screen shows a "Searching…" placeholder while
+    /// this is `Some(_)` and the results list is empty.
+    pub fn home_search_in_flight(&self) -> &Option<String> {
+        &self.home_search_in_flight
     }
 
     /// Toggle the `Cmd+K` search overlay. If it is already open, close it;
@@ -279,6 +399,7 @@ impl App {
         // Switching modes invalidates the WYSIWYG edit focus (a Raw view
         // has no splicable blocks to track).
         self.state.wysiwyg_editing = None;
+        self.state.wysiwyg_split_gen = 0;
     }
 
     /// `true` when the page at `abs_path` has a corpus row (PLAN-GUI §162–182
@@ -307,6 +428,7 @@ impl App {
             });
             // A new page → all WYSIWYG edit-state is stale.
             self.state.wysiwyg_editing = None;
+            self.state.wysiwyg_split_gen = 0;
         }
         if let Some(worker) = &self.worker {
             worker.send(data::Cmd::OpenPage(abs_path.to_string()));
@@ -320,6 +442,7 @@ impl App {
         self.state.selected_page = None;
         self.state.open_page = None;
         self.state.wysiwyg_editing = None;
+        self.state.wysiwyg_split_gen = 0;
     }
 
     /// Dismiss the open document's conversion/add-root banner for the
@@ -995,11 +1118,20 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
 
         // 1) Poll worker events (non-blocking; the empty case is normal).
+        //    *Before* the Home-search debounce, because a result landing in
+        //    this very frame is what clears `home_search_in_flight` and lets
+        //    the next dispatch (if the user has typed more) go through.
         if let Some(worker) = &self.worker {
             for evt in worker.recv() {
                 self.fold_event(evt);
             }
         }
+
+        // 1b) Home-screen live-search debounce. Cheap when not on Home
+        //     (early return). On Home, may dispatch a new `Cmd::Search`
+        //     (the worker does the SQL off-thread; we only see results
+        //     via the `Evt::SearchResults` fold above).
+        self.tick_home_search(ui);
 
         // 2) Process global keyboard shortcuts *before* the UI repaint so
         //    they take precedence over any per-pane focus handling.
@@ -1204,12 +1336,43 @@ impl App {
                 // *our* state, which means the *next* time one lands we
                 // overwrite it (the worker only sends one SearchResults per
                 // Search command).
-                let s = &mut self.state.search;
-                s.query = query;
-                s.scope = scope;
-                s.rows = rows;
-                s.missing_tag = missing_tag;
-                s.cursor = 0;
+                // The rule per the task: "if there was only one result, open
+                // that directly" — but *only* for a Home-fired search. The
+                // Cmd+K overlay has its own Enter-to-open (and the field is
+                // focused), so we must not also auto-open when `q_match` is
+                // false (a Cmd+K query lands here too). Compute the decision
+                // up-front from parameters (no state borrows yet).
+                let q = query;
+                let single_abs: Option<String> = rows.first().map(|r| r.abs_path.clone());
+                let single = rows.len() == 1;
+                let in_flight_q = self.home_search_in_flight.clone();
+                let q_match = in_flight_q.as_deref() == Some(q.as_str());
+                let on_home = self.state.selected_page.is_none()
+                    && self.state.launch.is_home()
+                    && matches!(&self.state.phase, crate::state::Phase::Ready);
+                // State writes: all the `search` writes happen while we hold
+                // no other borrows.
+                {
+                    let s = &mut self.state.search;
+                    s.query = q.clone();
+                    s.scope = scope;
+                    s.rows = rows;
+                    s.missing_tag = missing_tag;
+                    s.cursor = 0;
+                }
+                // Now the single-result auto-open (the rule). Done *after*
+                // the state writes so `open_page` can take its own borrows.
+                if on_home && q_match && single {
+                    if let Some(abs) = single_abs {
+                        self.open_page(&abs);
+                    }
+                    self.home_search_in_flight = None;
+                } else {
+                    // Multi / zero-row: the rows stay on the display; clear
+                    // the flag so `tick_home_search` can fire on the next
+                    // keystroke.
+                    self.home_search_in_flight = None;
+                }
             }
             data::Evt::Page {
                 abs_path,
@@ -1299,9 +1462,15 @@ impl App {
             }
             data::Evt::Created { abs_path, .. } => {
                 // A new note was written + indexed. Open it in the editor.
-                if let Some(worker) = &self.worker {
-                    worker.send(data::Cmd::OpenPage(abs_path));
-                }
+                //
+                // Call `self.open_page` (not a bare `worker.send(Cmd::OpenPage)`):
+                // `open_page` records the selected page *and* seeds the
+                // in-flight slot, then dispatches the worker command. Without
+                // `selected_page = Some(..)` the later `Evt::Page` fold drops
+                // into the "new slot" branch (app.rs:1237) which sets
+                // `open_page` but leaves `selected_page` `None`, and render
+                // then paints Home — the created page silently vanishes.
+                self.open_page(&abs_path);
                 self.state.save_status = data::SaveStatus::Saved;
             }
             data::Evt::Converted { abs_path, .. } => {
