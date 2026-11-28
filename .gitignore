@@ -4,6 +4,9 @@
 target/
 **/*.rs.bk
 
+# Python (e2e/e2e.py, kbci) — compile cache
+__pycache__/
+
 # X11 GUI smoke-test scratch (screenshots, runtime DB/WAL, launcher, pid)
 .smoke/
 

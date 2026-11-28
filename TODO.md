@@ -70,11 +70,11 @@ Spec: `MCP.md`. Home: `kb-hardened`, hidden `kb mcp` subcommand, stdio JSON-RPC.
 
 ## T3 — E2E test: install → create → search → toc → refresh
 
-- [ ] Write cross-platform e2e script: `cargo install` from tag → create root → create pages → `kb search` → `kb toc` → `kb refresh`; assert expected JSON/exit codes
-- [ ] Run green on Linux (native + musl binary)
+- [x] Write cross-platform e2e script: `e2e/e2e.py` — drives `--bin <kb>` through 14 assertions (add, search, toc, browse, create, refresh, modify→refresh→search, negative controls); `--pages N` parameterized (tested 2 and 5); `--keep`/`--verbose`/`--fail-fast` for debugging
+- [x] Run green on Linux (native + musl binary) — native `target/debug/kb-hardened`: 14/14 (0.71s); static-musl `x86_64-unknown-linux-musl/release/kb-hardened`: 14/14 (0.20s), static-pie confirmed
 - [ ] Run on Windows: **Win10 VM in QEMU/KVM is available for local instrumentation** (SSH/VNC in; pass PAT + `--db` as env, not args)
   - [ ] Capture the known-Windows problems and file/fix them here before CI (see T4)
-- [ ] Parameterize: `--db` path, page count, assertions as a single shared harness (shell or Rust test)
+- [x] Parameterize: `e2e/e2e.py` is the single shared harness — `--pages N`, `--bin <path>`, `--temp <dir>`, `--pages-dir <dir>`, `--keep`, `--verbose`, `--fail-fast`; no `shell=True`, UTF-8 decode, absolute paths throughout
 
 T3/T4 note: Windows problems spotted up front — the known suspect areas: path quoting in shell scripts, `~`/`USERPROFILE` data-dir resolution, `kb.db-wal`/`kb.db-shm` file locking under Windows, `cargo install` exit-code surfacing, and UTF-8 in the Windows console. Confirm each or clear it on the VM.
 
