@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use std::sync::{Mutex, OnceLock};
+
 use clap::Parser;
 
 mod app;
@@ -17,12 +19,109 @@ mod state;
 mod theme;
 mod ui;
 
+use crate::state::ViewMode;
+
 /// The time of process entry — the anchor for the first-frame budget
 /// (PLAN-GUI §3.4: the budget is measured from process spawn, not from when
 /// the event loop starts handing us frames). Evaluated on the first touch.
 fn process_start() -> Instant {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *START.get_or_init(Instant::now)
+}
+
+/// Per-frame app-side cost in microseconds. One entry per `App::ui` call
+/// (worker recv + tick_home_search + shortcuts + paint; the `request_repaint`
+/// and `max_frames` bookkeeping are deliberately excluded).
+///
+/// The static is a `OnceLock<Mutex<Vec<u128>>>` so the app can `push` into
+/// it without holding the lock across a paint (a `Mutex` is fine for this
+/// — the push is a single word into a `Vec`; the lock is held for nanoseconds).
+static FRAME_TIMES: OnceLock<Mutex<Vec<u128>>> = OnceLock::new();
+
+/// Record one frame's app-side cost.
+pub(crate) fn record_frame_us(us: u128) {
+    let mut v = FRAME_TIMES.get_or_init(Default::default).lock().unwrap();
+    v.push(us);
+}
+
+/// `(frames, min_us, p50_us, p95_us, max_us)` for the recorded frames.
+pub(crate) fn frame_stats() -> Option<(usize, u128, u128, u128, u128)> {
+    let v = FRAME_TIMES.get()?;
+    let mut sorted = v.lock().unwrap().clone();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let p50_idx = ((n as f64) * 0.50) as usize;
+    let p95_idx = ((n as f64) * 0.95) as usize;
+    Some((n, sorted[0], sorted[p50_idx], sorted[p95_idx], sorted[n - 1]))
+}
+
+/// Per-phase cost accumulator: total micros + call count, keyed by a stable
+/// phase name. The paint path records each hot sub-phase here so
+/// `print_phase_report` can show where the frame budget goes. The static is
+/// an `OnceLock<Mutex<...>>` (the app thread pushes a couple of numbers per
+/// frame — the lock is held for nanoseconds).
+static PHASE_TIMINGS: OnceLock<Mutex<std::collections::BTreeMap<String, (u128, u64)>>> =
+    OnceLock::new();
+
+/// Record one occurrence of a named paint phase (e.g. `"md::parse"`,
+/// `"corpus clone ×N"`). No-op when profiling is off *for that call site*
+/// (the sites gate on `phase_profile_enabled` before constructing the
+/// string, so this is only called for the benchmarked runs).
+pub(crate) fn record_phase_us(name: &str, us: u128) {
+    let mut m = PHASE_TIMINGS.get_or_init(Default::default).lock().unwrap();
+    let e = m.entry(name.to_owned()).or_default();
+    e.0 += us;
+    e.1 += 1;
+}
+
+/// The `--frame-times` flag doubles as the phase-profile switch (the
+/// benchmark enables both the whole-frame and the per-phase views).
+pub(crate) fn phase_profile_enabled() -> bool {
+    PHASE_TIMINGS.get().is_some()
+}
+
+/// Armed by `main` when `--frame-times` is set, flipping `phase_profile_enabled`
+/// to `true` for the run.
+pub(crate) fn arm_phase_profile() {
+    let _ = PHASE_TIMINGS.get_or_init(Default::default);
+}
+
+/// Print the per-phase breakdown: for each phase, total micros, call count,
+/// and average. The benchmark test reads the whole stdout and greps these
+/// lines to attribute the frame budget.
+pub(crate) fn print_phase_report() {
+    let Some(m) = PHASE_TIMINGS.get() else {
+        return;
+    };
+    let m = m.lock().unwrap();
+    if m.is_empty() {
+        return;
+    }
+    for (name, (total_us, count)) in m.iter() {
+        let avg_us = total_us / *count as u128;
+        println!(
+            "[kb-gui] phase {name}: total={total_us}us calls={count} avg={avg_us}us"
+        );
+    }
+}
+
+/// Print a one-line report of the recorded frame costs. The format
+/// `frames=N min=...us p50=...us p95=...us max=...us` is what the
+/// `kb-gui/tests/fps_benchmark.rs` test parses against.
+pub(crate) fn print_frame_report() {
+    match frame_stats() {
+        Some((n, min_us, p50_us, p95_us, max_us)) => {
+            let p50_fps = 1_000_000.0 / p50_us as f64;
+            let p95_fps = 1_000_000.0 / p95_us as f64;
+            println!(
+                "[kb-gui] frame_stats frames={n} min={min_us}us p50={p50_us}us p95={p95_us}us max={max_us}us  (p50={p50_fps:.1}fps  p95={p95_fps:.1}fps)"
+            );
+        }
+        None => println!("[kb-gui] frame_stats: no frames recorded"),
+    }
 }
 
 /// kb-gui — a native keyboard-first desktop client for the kb knowledge base.
@@ -54,6 +153,20 @@ struct Args {
     /// A Markdown page to open after the shell appears (`file` or
     /// `file#Section`). Optional — without it, the app lands on Home.
     page: Option<String>,
+
+    /// Print a per-frame app-side cost summary (frames / min / p50 / p95 / max)
+    /// to stdout at exit. Combined with `--max-frames N`, this gives a
+    /// headless deterministic frame measurement for the open file.
+    #[arg(long)]
+    frame_times: bool,
+
+    /// Force the launched page into a specific view: `formatted` (the
+    /// WYSIWYG block editor — the heavy render path) or `raw` (the monospace
+    /// source view). Without it, corpus pages open `Raw` and out-of-corpus
+    /// files open `Formatted` (the historical default). Used to benchmark a
+    /// specific render path.
+    #[arg(long, value_name = "formatted|raw")]
+    view: Option<String>,
 }
 
 /// Route an argv page spec into a [`state::LaunchRoute`] (PLAN-GUI §3.4:
@@ -114,6 +227,9 @@ pub(crate) fn record_first_frame() {
 pub fn main() {
     let args = Args::parse();
     let want_report = args.startup_report || trace_startup();
+    if args.frame_times {
+        crate::arm_phase_profile();
+    }
 
     let theme = match args.theme.as_str() {
         "light" => state::ThemeChoice::Light,
@@ -130,6 +246,15 @@ pub fn main() {
 
     let launch = route_from_arg(args.page);
     let max_frames = args.max_frames;
+    let launch_view: Option<ViewMode> = match args.view.as_deref() {
+        None => None,
+        Some("formatted") => Some(ViewMode::Formatted),
+        Some("raw") => Some(ViewMode::Raw),
+        Some(other) => {
+            eprintln!("kb-gui: unknown --view {other:?} (use `formatted` or `raw`)");
+            std::process::exit(2);
+        }
+    };
     // Resolve the theme *once* so frame 1 and the steady-state app agree
     // (PLAN-GUI §11.3: no theme flicker between the `CreationContext` and
     // the first `update`).
@@ -147,6 +272,9 @@ pub fn main() {
             crate::theme::apply(&cc.egui_ctx, &resolved_theme);
             let mut app = app::App::new(args.db.clone(), launch.clone(), theme);
             app.set_max_frames(max_frames);
+            if let Some(m) = launch_view {
+                app.state_mut().launch_view = Some(m);
+            }
             Ok(Box::new(app))
         }),
     );
@@ -161,5 +289,10 @@ pub fn main() {
             Some(ms) => eprintln!("[kb-gui] {}", state::StartupReport::new(ms).line()),
             None => eprintln!("[kb-gui] first frame never painted (window closed early?)"),
         }
+    }
+
+    if args.frame_times {
+        print_frame_report();
+        print_phase_report();
     }
 }

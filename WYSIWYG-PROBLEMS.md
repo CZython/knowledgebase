@@ -1,0 +1,169 @@
+# WYSIWYG (Formatted view) — problems & required fixes
+
+Live problem list for the `kb-gui` Formatted (WYSIWYG) editor. This is the
+working backlog for the `perf/wysiwyg-resolution-cache` line of work; each
+item has its acceptance criteria so the next session can verify it.
+
+Cross-refs: `TODO.md` (T1 / G4), `PLAN-GUI.md` §8 (WYSIWYG editing model).
+Status legend: `[ ]` not started · `[~]` in progress · `[x]` done.
+
+> **Branch rule (user directive):** every fix/feature lands on a branch
+> *other than* `dev` and `main`. The work in this file lives on
+> `perf/wysiwyg-resolution-cache`.
+
+---
+
+## A. Per-frame cost (idle render was 105 ms ⇒ target ≤ 8.33 ms)
+
+- [x] A1 — Cache WYSIWYG resolution (O(n²) per-frame root cause)
+  - Root cause: `splicible_root_blocks` + the per-block splicibility
+    re-derive in the paint loop re-solved every block byte-range every frame
+    (~52 ms + ~52 ms = ~105 ms/frame).
+  - Fix: `WysiwygResolution` struct in `ui/block_edit.rs`, cached on `App`
+    (`wysiwyg_cache`, keyed by the full open-page body); `wysiwyg_fields()`
+    returns a cloned value; `paint()` clones the 5 fields into locals so the
+    borrow ends before `&mut app` calls; the loop reads `splicable[idx]`
+    (O(1) bool) instead of re-solving.
+- [x] A2 — `tests/fps_benchmark.rs` green: p50=1132 µs, p95=1346 µs
+  (budget 8333 µs). Was 105 ms before caching (~93× improvement).
+- [x] A3 — `tests/interaction_latency.rs` green: keystroke→visible
+  p50=33 ms, p95=34 ms (budget 50 ms). Key finding: a focused `TextEdit`
+  never goes idle (blinking cursor), so `Settle(N)` always burns its full N
+  frames (~300 ms) — that is an *inspection* artifact, not user cost. Timing
+  to the `Done` reply (the frame with the keystroke already painted) is the
+  honest measure.
+- [ ] A4 — Remove (or gate behind `phase_profile_enabled()`) the transient
+  phase-profiling timers in `block_edit` / `md` / `app`. Currently behind
+  `phase_profile_enabled()` in `block_edit.rs` (`be:whole loop` at line 274);
+  confirm every `record_phase_us` / `phase_profile_enabled` site is gated, and
+  drop the now-unused statics in `main.rs`.
+- [ ] A5 — Fix the pre-existing clippy `redundant_locals` at
+  `fps_benchmark.rs:240` (binding `line` redefined at :235).
+
+---
+
+## B. List editing in the Formatted view (current gaps)
+
+Today (see `ui/splice.rs:135` `tight_list_span_for`, `ui/block_edit.rs:371`,
+`splice.rs:324` `serialize_block`):
+
+- **Bullet / numbered (tight):** ✅ whole list = one multiline `TextEdit`
+  showing marker-stripped item text, one item per line; Enter adds a line;
+  arrows navigate lines; markers (`-*` / `1.`) regenerated on save. Works.
+- **Checklist:** ⚠️ item text edits, but there is *no* clickable checkbox —
+  checked/unchecked is only round-tripped verbatim; boxes cannot be toggled
+  in place. **Fix required (B1).**
+- **Loose / nested lists, or any list item containing a paragraph or code
+  block:** ⚠️ *not* splicable → rendered **read-only** (no editing). **Fix
+  required (B2 — "all lines editable").**
+
+### B1 — Checklist: clickable checkboxes (+ special-case markers)
+
+- [ ] Render each checklist item with a **real, clickable checkbox** whose
+  checked state is editable in place and persists on save.
+- [ ] **Special-case markers** `[… ]` where the single character is one of
+  `i  ?  -  ~` (e.g. `- [i] note`, `- [?] open question`, `- [-] deleted`,
+  `- [~] deprecated`): render the box **containing that character** (not a
+  checked/empty box) and make it **not clickable** (read-only glyph).
+- [ ] **Click rule (decided):** only `i ? - ~` are non-clickable glyphs.
+  The GFM-standard ` ` / `x` / `X` stay a **clickable** checkbox toggling
+  checked/unchecked. **Any other** single character defaults to a *plain*
+  (empty) box that still toggles — we do not invent a new "is that your
+  marker?" path for unrecognized characters.
+- [ ] **Model change:** `md.rs` `Block::ListItem { task: Option<bool> }` and
+  `splice.rs` `tasks: Vec<bool>` (and the `[x]`/`[ ]` emit at
+  `serialize_block:361-378`) must carry the *actual* marker text, not just a
+  bool, so `[i]`/`[?]`/`[-]`/`[~]` round-trip verbatim.
+- [ ] New unit tests in `splice.rs`: round-trip each of `[ ] [x] [i] [?] [-]
+  [~]`; toggling a normal box; a special marker never toggles.
+
+### B2 — All lines editable (close the read-only gap)
+
+- [ ] Every top-level line/block in the Formatted view is editable
+  (headings, paragraphs, code, **loose list items**, **nested list items**,
+  blockquotes, table rows) — no more "falls back read-only" path for content
+  the user can see and expect to edit.
+- [ ] Where a block is a *container* (loose list, blockquote, table), decide
+  the editable unit: **per item/row** (recommended, matches the new
+  double-click model below) vs. whole-container. Record the decision in the
+  item when done.
+
+---
+
+## C. Edit interaction model (rework on top of B2)
+
+Current model (`ui/block_edit.rs:269`): *single-click* a rendered block → it
+becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
+`Esc` exits. The requested model below replaces this for line-level editing.
+
+- [ ] C0 — Click semantics (all decided):
+  - **no line open in editing** → **single click** on a line *selects* it
+    (highlights it; no editing), mirroring the current single-click
+    highlighting. **Double-click** opens the editor for that line.
+  - **a line is open in editing** + single click **on a different line** →
+    close the open editor, commit + save it, and select (highlight) the
+    newly-clicked line (it does *not* immediately open its editor — a second
+    double-click does).
+  - **a line is open in editing** + single click **on that same open line** →
+    move the text cursor to the mouse position (egui default; does not
+    re-open / re-select).
+- [ ] C1 — The editor is a single-line `TextEdit` that shows the **raw,
+  unformatted** text of the line (the Markdown source of that block/line,
+  markers and inline syntax included — *not* the marker-stripped plain text
+  the current `flat_text()` path emits).
+  - Consequence: for lists, `serialize_block` must re-add the list marker
+    (`-*` / `1.`) on save since the edited text is the raw *line* content;
+    reconcile with the existing marker-stripped `plain_text` path so the two
+    don't double-mark or lose the marker.
+- [ ] C2 — **Up / Down arrow keys switch the active editor to the previous /
+  next editable line** (decided: Up = previous line, Down = next line; they are
+  *line* navigation, **not** caret movement). Moving to a new line opens its
+  editor with its raw text and **focuses the caret at the end** (sensible
+  default — record if we want otherwise). **Stop at the ends** (decided: Up on
+  first / Down on last does nothing, no wrap). Requires every line editable
+  (B2).
+  - **Left / Right** are the ordinary egui caret within the open line — *no*
+    special behavior needed (egui already does this). Do not hijack them for
+    line switching.
+- [ ] C3 — On **close**, the edited line must end up persisted. Two steps:
+  (a) splice the line's final text into the in-memory page body (today's
+  `commit_block`, span-isolated — commit-on-keystroke already does this
+  live), then (b) dispatch the **Save** to disk. Outside-click (C0) and `Esc`
+  both close → both should leave a saved state. Decide + record: does close
+  *always* save to disk, or only when the body changed (skip a no-op save)?
+  (Default: save only when the line text actually changed.)
+- [ ] C4 — e2e coverage in `tests/e2e_inspection.rs` (or a new test file):
+  double-click a line → type → Up/Down to the next line → type → click
+  outside → assert both edits persisted to disk.
+
+---
+
+## D. Live-Home-search dispatch (done; needs the e2e)
+
+- [x] D1 — `tick_home_search` never re-dispatches while the same query is in
+  flight (`app.rs:334`), and drops in-flight on leaving Home / when the text
+  is cleared.
+- [x] D2 — `fold_event` `Evt::SearchResults` only auto-opens a single-row
+  result when `on_home && q_match && single` (`app.rs:1423`) — `q_match` is
+  `home_search_in_flight == Some(query)`, so a stale superseded result does
+  *not* auto-open, and the Cmd+K overlay (focus-driven Enter-to-open) is not
+  double-opened.
+- [ ] D3 — **Two-sequential-search e2e:** type query A (lands N results),
+  immediately type query B; assert the UI shows B's rows, that A's stale
+  single-row result did *not* auto-open, and B's single-row result *did*.
+  (Reproduces the "premature auto-open / stale re-fire" regressions.)
+
+---
+
+## E. Definition of done (full gate, every change)
+
+```sh
+cargo build --release -p kb-gui
+cargo clippy -p kb-gui --all-targets          # 0 new warnings
+cargo test --release -p kb-gui                # unit + e2e_inspection
+                                              # + fps_benchmark + interaction_latency
+```
+
+Land on a non-`dev`/non-`main` branch; keep the WYSIWYG unit tests green
+(`splice.rs` 28 tests, `md.rs` list tests, `block_edit.rs` split-commit
+tests) as items land.

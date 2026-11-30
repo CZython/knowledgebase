@@ -476,6 +476,9 @@ pub struct AppState {
     /// PLAN-GUI §6.13/§6.14).
     pub roots_known: bool,
     pub launch: LaunchRoute,
+    /// A CLI `--view` override for the initial page open (`None` = default).
+    /// Consumed once by `apply_launch_route`; ignored otherwise.
+    pub launch_view: Option<ViewMode>,
     /// Read for theme application at startup; G6 repaints on live switches.
     #[allow(dead_code)] // read by the G6 live theme-switch pass (PLAN-GUI §11)
     pub theme: ThemeChoice,
@@ -606,6 +609,7 @@ impl AppState {
             ungated_count: 0,
             roots_known: false,
             launch,
+            launch_view: None,
             theme,
             distinct_languages: Vec::new(),
             collection: CollectionKey::All,

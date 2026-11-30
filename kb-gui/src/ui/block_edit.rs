@@ -48,6 +48,70 @@ fn heading_size(level: u8) -> f32 {
     }
 }
 
+/// The expensive WYSIWYG resolution of an open page's full body: the parsed
+/// IR, the splicable-subset edits, and the per-block splicibility map. The
+/// `body` field is the cache key — the App re-derives the whole thing only
+/// when the body bytes change (an edit), and recycles it on every idle frame.
+///
+/// This is the 105 ms/frame of recomputation the `fps_benchmark` phase report
+/// attributed to `splicible_root_blocks` + the per-block splicibility re-derive
+/// in `paint`; caching turns an idle frame into a plain re-render (~1 ms).
+#[derive(Clone)]
+pub struct WysiwygResolution {
+    /// The full open-page body (frontmatter included) this entry was built
+    /// from — the equality key a cache hit checks before trusting the rest.
+    pub body: String,
+    /// Untouched frontmatter bytes (re-attached verbatim on commit).
+    pub prefix: String,
+    /// The body-relative Markdown slice `doc` was parsed from.
+    pub md_body: String,
+    /// The parsed IR (the render walk target).
+    pub doc: md::Doc,
+    /// The splicable-subset edits, in document order.
+    pub edits: Vec<BlockEdit>,
+    /// `splicable[idx]` = block arena-index `idx` is in the splicable subset
+    /// (a heading / paragraph / code that resolves a span, or a tight list).
+    /// Aligned to `doc.blocks` length; precomputed once so the paint loop can
+    /// decide read-vs-edit per block without re-solving a span each frame.
+    pub splicable: Vec<bool>,
+}
+
+/// Derive the [WysiwygResolution] for a full open-page body: split off the
+/// frontmatter, parse the body to the IR, solve the splicable subset, and
+/// record which block arena-indices are splicable (so the paint loop can
+/// consult a `Vec<bool>` instead of re-calling `Block::range` /
+/// `tight_list_span_for` per block every frame).
+pub fn compute_resolution(body: &str) -> WysiwygResolution {
+    let (prefix, md_body) = split_frontmatter(body);
+    let doc = md::parse(&md_body);
+    let edits = splicible_root_blocks(&doc, &md_body);
+    // Splicable map: a block is splicable iff it is one of the splicable kinds
+    // AND it has a resolvable span in the body (matches `splicible_root_blocks`
+    // exactly, so the paint loop's splicable-subset counter stays in lockstep
+    // with `edits`).
+    let mut splicable = vec![false; doc.blocks.len()];
+    for &idx in &doc.root {
+        let sp = match doc.blocks.get(idx) {
+            Some(md::Block::Heading { .. } | md::Block::Paragraph { .. } | md::Block::Code { .. }) => {
+                doc.blocks[idx].range(&md_body).is_some()
+            }
+            Some(md::Block::List { .. }) => {
+                super::splice::tight_list_span_for(&doc, &md_body, idx).is_some()
+            }
+            _ => false,
+        };
+        splicable[idx] = sp;
+    }
+    WysiwygResolution {
+        body: body.to_string(),
+        prefix,
+        md_body,
+        doc,
+        edits,
+        splicable,
+    }
+}
+
 /// Paint the Formatted view as a *view-editable* document.
 ///
 /// Read mode (default): all blocks render as rich formatted text. Splicable
@@ -70,11 +134,22 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         return;
     };
 
-    // Split the full file into (untouched frontmatter bytes) + the body-relative
-    // Markdown slice. `md::Block::range` targets byte offsets *into the
-    // body-relative slice* (§8 tests confirm body-relative ranges), so we splice
-    // that slice and re-attach the frontmatter bytes verbatim on commit.
-    let (prefix, md_body) = split_frontmatter(body);
+    // Expensive WYSIWYG resolution (parse + splicable-span solving), cached on
+    // the App keyed by the full open-page body. The body is immutable between
+    // edits, so an idle frame recycles the cached Doc/resolution and only
+    // re-renders — no re-parse, no re-solving of block byte-ranges. (Before
+    // caching this was ~105 ms/frame; after, an idle frame is ~1–2 ms.)
+    //
+    // `wysiwyg_fields` borrows `app` for its duration; we immediately clone the
+    // data we need into locals so the borrow ends before the loop calls
+    // `link_handler(app)` / `commit_block(app, …)` (which need `&mut app`).
+    let res = app.wysiwyg_fields(body);
+    let prefix = res.prefix.clone();
+    let md_body = res.md_body.clone();
+    let doc = res.doc.clone();
+    let edits = res.edits.clone();
+    let splicable = res.splicable.clone();
+    // `res` is fully read — the App borrow ends here.
 
     if md_body.trim().is_empty() {
         ui.weak(if prefix.is_empty() {
@@ -85,8 +160,6 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         return;
     }
 
-    let doc = md::parse(&md_body);
-    let edits = splicible_root_blocks(&doc, &md_body);
     if edits.is_empty() {
         // Nothing splicable (a list-only / quote-only document, etc.) — fall
         // back to the read-only renderer for the whole body.
@@ -115,22 +188,15 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     // on the *next* frame (and grabs focus there — see `paint_widget`).
     let editing = app.state().wysiwyg_editing;
     let mut splicable_pos: usize = 0;
+    let loop0 = std::time::Instant::now();
     for &idx in &doc.root {
-        let Some(block) = doc.blocks.get(idx) else {
-            continue;
-        };
-        // Splicable iff it is one of the splicable kinds AND it has a
-        // resolvable span in the body (matches `splicible_root_blocks`
-        // exactly, so the counter stays in lockstep with the edits vec).
-        let splicable = match block {
-            md::Block::Heading { .. } | md::Block::Paragraph { .. } | md::Block::Code { .. } => {
-                block.range(&md_body).is_some()
-            }
-            md::Block::List { .. } => {
-                super::splice::tight_list_span_for(&doc, &md_body, idx).is_some()
-            }
-            _ => false,
-        };
+        // Splicibility is precomputed in the cached [WysiwygResolution] (the
+        // `splicable` map, aligned to `doc.blocks`), so the loop consults a
+        // `Vec<bool>` instead of re-solving a byte-range per block per frame.
+        //
+        // This replaces the per-block `splicable = match block { Heading|Paragraph|Code => block.range(), List => tight_list_span_for() }`
+        // which was O(n²) at 15 ms/frame (the `be:loop splicible-derive` timer).
+        let splicable = *splicable.get(idx).unwrap_or(&false);
         if !splicable {
             let mut handler = link_handler(app);
             render::paint_single_with(ui, &doc, idx, &mut handler);
@@ -204,6 +270,9 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
                 app.state_mut().wysiwyg_editing = Some(splicable_pos - 1);
             }
         }
+    }
+    if crate::phase_profile_enabled() {
+        crate::record_phase_us("be:whole loop (render+derive)", loop0.elapsed().as_micros());
     }
 }
 
