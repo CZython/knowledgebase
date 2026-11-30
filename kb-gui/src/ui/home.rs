@@ -65,25 +65,31 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
         // overlay both see the current text.
         app.state_mut().search.query = local;
 
-        // Action row — tight spacing (the plan: "buttons close under the
-        // input, not stranded far below").
+        // Action row — tight spacing. `ui.horizontal_centered` left-aligns a
+        // multi-widget group AND reserves the full remaining panel height,
+        // which strands the buttons bottom-left and pushes the list down; so
+        // we use a measure-and-place centered row (same pattern as
+        // `welcome::centered_row`) that centers the *group* as a unit and
+        // claims only the row's own height.
         ui.add_space(8.0);
-        ui.horizontal_centered(|ui| {
-            if ui.button("Open existing page…").clicked() {
-                let abs = app.state().pages.first().map(|p| p.abs_path.clone());
-                if let Some(abs) = abs {
-                    app.open_page(&abs);
-                }
+        let (b1, b2, b3) = centered_row3(
+            ui,
+            || egui::Button::new("Open existing page…"),
+            || egui::Button::new("Create new page…"),
+            || egui::Button::new("Open Markdown file…"),
+        );
+        if b1.clicked() {
+            let abs = app.state().pages.first().map(|p| p.abs_path.clone());
+            if let Some(abs) = abs {
+                app.open_page(&abs);
             }
-            ui.add_space(4.0);
-            if ui.button("Create new page…").clicked() {
-                app.open_create_note();
-            }
-            ui.add_space(4.0);
-            if ui.button("Open Markdown file…").clicked() {
-                crate::ui::welcome::picker_open_file(app);
-            }
-        });
+        }
+        if b2.clicked() {
+            app.open_create_note();
+        }
+        if b3.clicked() {
+            crate::ui::welcome::picker_open_file(app);
+        }
     });
 
     // --- Results / placeholders -----------------------------------------
@@ -116,4 +122,62 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
     } else if !query.trim().is_empty() {
         ui.weak("No matching pages");
     }
+}
+
+/// Lay out a three-item row (left-to-right) with the *group* centered
+/// horizontally in the surrounding container, at natural height.
+///
+/// Generalizes `welcome::centered_row` (two-item) to three. egui has no
+/// "center a *group* of widgets along the main axis" helper — a scope's
+/// children always start from the container's left edge (which is why
+/// single-widget lines center but a visible `ui.horizontal` scope does not)
+/// and `ui.horizontal_centered` additionally reserves the full remaining
+/// height — so we measure each item's size in an invisible probe scope and
+/// `ui.place` the real widgets into hand-computed, centered rects. The row's
+/// slot is claimed in the parent so the cursor advances past exactly the
+/// row height — no leftover space reserved.
+fn centered_row3<W: egui::Widget>(
+    ui: &mut egui::Ui,
+    make_first: impl Fn() -> W,
+    make_second: impl Fn() -> W,
+    make_third: impl Fn() -> W,
+) -> (egui::Response, egui::Response, egui::Response) {
+    let (s1, s2, s3) = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .invisible(),
+            |probe| {
+                let r1 = probe.add(make_first()).rect;
+                let r2 = probe.add(make_second()).rect;
+                let r3 = probe.add(make_third()).rect;
+                (r1.size(), r2.size(), r3.size())
+            },
+        )
+        .inner;
+    let gap = ui.spacing().item_spacing.x;
+    let row_w = s1.x + gap + s2.x + gap + s3.x;
+    let slot_left = ui.cursor().left() + (ui.available_width() - row_w).max(0.0) / 2.0;
+    let slot_top = ui.cursor().top();
+    let slot_h = s1.y.max(s2.y).max(s3.y);
+    // Claim the row's bounding box in the parent so the cursor advances
+    // past exactly the row height — no leftover space reserved.
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+        egui::pos2(ui.cursor().left(), slot_top),
+        egui::vec2(ui.available_width(), slot_h),
+    ));
+    // Left-anchor each item so the group stays contiguous; center each item
+    // vertically around the slot mid-line so taller/shorter items align.
+    let cy = slot_top + slot_h / 2.0;
+    let rect1 = egui::Rect::from_min_size(egui::pos2(slot_left, cy - s1.y / 2.0), s1);
+    let rect2 = egui::Rect::from_min_size(egui::pos2(slot_left + s1.x + gap, cy - s2.y / 2.0), s2);
+    let rect3 = egui::Rect::from_min_size(
+        egui::pos2(slot_left + s1.x + gap + s2.x + gap, cy - s3.y / 2.0),
+        s3,
+    );
+    (
+        ui.place(rect1, make_first()),
+        ui.place(rect2, make_second()),
+        ui.place(rect3, make_third()),
+    )
 }

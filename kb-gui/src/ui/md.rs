@@ -166,7 +166,11 @@ impl Block {
     /// Returns `None` if the anchor is not found (a degenerate document); the
     /// caller falls back to the read-only rendering for that block.
     pub fn range(&self, body: &str) -> Option<std::ops::Range<usize>> {
+        let lt0 = std::time::Instant::now();
         let lines = lines_of(body);
+        if crate::phase_profile_enabled() {
+            crate::record_phase_us("md:lines_of", lt0.elapsed().as_micros());
+        }
         match self {
             Block::Heading { level, inlines } => {
                 let text = ws_strip(&flat_text(inlines));
@@ -178,7 +182,12 @@ impl Block {
                 Some(lines[idx].0..end_of(&lines, idx))
             }
             Block::Paragraph { inlines } => {
+                let p0 = std::time::Instant::now();
                 let text = ws_strip(&flat_text(inlines));
+                if crate::phase_profile_enabled() {
+                    crate::record_phase_us("md:para flat_text", p0.elapsed().as_micros());
+                }
+                let s0 = std::time::Instant::now();
                 for i in 0..lines.len() {
                     if lines[i].1.trim().is_empty() {
                         continue;
@@ -191,9 +200,15 @@ impl Block {
                             .collect::<Vec<_>>()
                             .join("\n");
                         if ws_strip(&plain_in(&run)) == text {
+                            if crate::phase_profile_enabled() {
+                                crate::record_phase_us("md:para search", s0.elapsed().as_micros());
+                            }
                             return Some(lines[i].0..end_of(&lines, j));
                         }
                     }
+                }
+                if crate::phase_profile_enabled() {
+                    crate::record_phase_us("md:para search", s0.elapsed().as_micros());
                 }
                 None
             }
