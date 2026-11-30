@@ -237,14 +237,11 @@ fn parse_percentiles(stdout: &str) -> Option<(u128, u128)> {
         .find(|l| l.contains("frame_stats"))?
         .split_once("frame_stats")?;
     let _ = start;
-    let line = line; // everything after the marker on the matched line
+    // `line` = everything after the marker on the matched line.
     fn grab(line: &str, key: &str) -> Option<u128> {
         let idx = line.find(key)?;
         let rest = &line[idx + key.len()..];
-        let digits: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         digits.parse().ok()
     }
     let p50 = grab(line, "p50=")?;
@@ -270,12 +267,11 @@ fn fps_benchmark() {
     }
     // This gate measures a release build. A debug `target/` (e.g. from a
     // `cargo test --workspace` run) must not turn it red — self-skip.
-    let is_release = gui
-        .to_string_lossy()
-        .split('/')
-        .any(|seg| seg == "release");
+    let is_release = gui.to_string_lossy().split('/').any(|seg| seg == "release");
     if !is_release {
-        eprintln!("[fps] not a release build ({gui:?}) — skipping (run via `cargo test --release`)");
+        eprintln!(
+            "[fps] not a release build ({gui:?}) — skipping (run via `cargo test --release`)"
+        );
         return;
     }
 
@@ -290,14 +286,13 @@ fn fps_benchmark() {
         page.display()
     );
 
-    let (code, stdout, stderr) =
-        match run_frame_measure(&display, &gui, &db_path, &page) {
-            Ok(r) => r,
-            Err(msg) => {
-                eprintln!("[fps] {msg} — skipping");
-                return;
-            }
-        };
+    let (code, stdout, stderr) = match run_frame_measure(&display, &gui, &db_path, &page) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("[fps] {msg} — skipping");
+            return;
+        }
+    };
 
     if let Some((p50, p95)) = parse_percentiles(&stdout) {
         eprintln!(
@@ -321,5 +316,8 @@ fn fps_benchmark() {
 
     // Belt-and-braces: a nonzero exit must surface (caught here if the frame
     // report line was still present, e.g. an early panic after partial paint).
-    assert_eq!(code, 0, "kb-gui exited nonzero with code {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        code, 0,
+        "kb-gui exited nonzero with code {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }

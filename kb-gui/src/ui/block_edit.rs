@@ -92,9 +92,9 @@ pub fn compute_resolution(body: &str) -> WysiwygResolution {
     let mut splicable = vec![false; doc.blocks.len()];
     for &idx in &doc.root {
         let sp = match doc.blocks.get(idx) {
-            Some(md::Block::Heading { .. } | md::Block::Paragraph { .. } | md::Block::Code { .. }) => {
-                doc.blocks[idx].range(&md_body).is_some()
-            }
+            Some(
+                md::Block::Heading { .. } | md::Block::Paragraph { .. } | md::Block::Code { .. },
+            ) => doc.blocks[idx].range(&md_body).is_some(),
             Some(md::Block::List { .. }) => {
                 super::splice::tight_list_span_for(&doc, &md_body, idx).is_some()
             }
