@@ -235,9 +235,7 @@ impl Client {
         }
         let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         if version != egui_inspection::protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "egui_inspection version mismatch (peer={version})"
-            ));
+            return Err(format!("egui_inspection version mismatch (peer={version})"));
         }
         Ok(Self { stream: s })
     }
@@ -368,10 +366,7 @@ fn wait_until(
 }
 
 fn rect_centre(r: &egui::accesskit::Rect) -> egui::Pos2 {
-    egui::Pos2::new(
-        (r.x0 + r.x1) as f32 / 2.0,
-        (r.y0 + r.y1) as f32 / 2.0,
-    )
+    egui::Pos2::new((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
 }
 
 fn click_at(events: &mut Vec<egui::Event>, pos: egui::Pos2) {
@@ -435,10 +430,15 @@ fn interaction_latency() {
     };
 
     // --- Wait for the initial paint (window exists).
-    wait_until(&mut c, Instant::now() + Duration::from_secs(60), "window painted", &mut |t| {
-        let (n, r) = flatten_tree(t);
-        find_node(&n, r, |n| n.role() == egui::accesskit::Role::Window).is_some()
-    })
+    wait_until(
+        &mut c,
+        Instant::now() + Duration::from_secs(60),
+        "window painted",
+        &mut |t| {
+            let (n, r) = flatten_tree(t);
+            find_node(&n, r, |n| n.role() == egui::accesskit::Role::Window).is_some()
+        },
+    )
     .expect("kb-gui did not paint a window within 60 s");
     eprintln!("[latency] initial paint observed");
 
@@ -478,9 +478,10 @@ fn interaction_latency() {
     // the same way e2e_inspection.rs does: exact value + below the ~45px
     // chrome row + inside the center pan (x0>303, x1<900).
     let heading_label_id = find_node(&n, r, |n| {
-        (n.role() == egui::accesskit::Role::Label
-            || n.role() == egui::accesskit::Role::TextRun)
-            && n.value().map(|v| v.contains("Latency Probe")).unwrap_or(false)
+        (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+            && n.value()
+                .map(|v| v.contains("Latency Probe"))
+                .unwrap_or(false)
             && n.bounds()
                 .map(|b| b.x0 > 303.0 && b.x1 < 900.0 && b.y0 > 45.0)
                 .unwrap_or(false)
@@ -496,14 +497,22 @@ fn interaction_latency() {
         let mut evs = Vec::new();
         click_at(&mut evs, click_pos);
         let t0 = c.apply_events_with_settle(evs).expect("click heading");
-        eprintln!("[latency] heading click RTT = {:?} (not counted, warm-up)", t0.elapsed());
+        eprintln!(
+            "[latency] heading click RTT = {:?} (not counted, warm-up)",
+            t0.elapsed()
+        );
     }
 
     // --- Verify the heading is now a `TextInput` (we entered edit mode).
-    wait_until(&mut c, Instant::now() + Duration::from_secs(15), "heading became TextEdit", &mut |t| {
-        let (n, r) = flatten_tree(t);
-        find_node(&n, r, is_textedit).is_some()
-    })
+    wait_until(
+        &mut c,
+        Instant::now() + Duration::from_secs(15),
+        "heading became TextEdit",
+        &mut |t| {
+            let (n, r) = flatten_tree(t);
+            find_node(&n, r, is_textedit).is_some()
+        },
+    )
     .expect("heading did not enter WYSIWYG edit mode after click");
     eprintln!("[latency] heading is now a TextEdit — entering edit mode confirmed");
 
@@ -517,7 +526,9 @@ fn interaction_latency() {
         let (n, r) = flatten_tree(&tree);
         let edit_id = find_node(&n, r, |n| {
             is_textedit(n)
-                && n.value().map(|v| v.contains("Latency Probe")).unwrap_or(false)
+                && n.value()
+                    .map(|v| v.contains("Latency Probe"))
+                    .unwrap_or(false)
         })
         .expect("WYSIWYG heading field not found for focus");
         let eb = n.get(&edit_id).unwrap().bounds().expect("field has bounds");
@@ -572,9 +583,7 @@ fn interaction_latency() {
                 }
             }
             if Instant::now() >= deadline {
-                panic!(
-                    "keystroke {i}: token {token:?} did not appear in a TextEdit within 5 s"
-                );
+                panic!("keystroke {i}: token {token:?} did not appear in a TextEdit within 5 s");
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -585,16 +594,15 @@ fn interaction_latency() {
     dts_us.sort();
     let n = dts_us.len() as u128;
     let p50 = dts_us[(n as usize / 2).min(n as usize - 1)];
-    let p95 = dts_us[((n * 95) as usize / 100).min(n as usize - 1).max(n as usize - 1)];
+    let p95 = dts_us[((n * 95) as usize / 100)
+        .min(n as usize - 1)
+        .max(n as usize - 1)];
     let min_us = dts_us[0];
     let max_us = dts_us[dts_us.len() - 1];
     eprintln!(
         "[latency] keystroke→visible: n={n} min={min_us}us p50={p50}us p95={p95}us max={max_us}us (budget {BUDGET_MS}ms)"
     );
-    eprintln!(
-        "[latency] samples (us): {:?}",
-        dts_us
-    );
+    eprintln!("[latency] samples (us): {:?}", dts_us);
 
     assert!(
         p50 <= BUDGET_MS * 1000,

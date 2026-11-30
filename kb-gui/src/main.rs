@@ -55,7 +55,13 @@ pub(crate) fn frame_stats() -> Option<(usize, u128, u128, u128, u128)> {
     let n = sorted.len();
     let p50_idx = ((n as f64) * 0.50) as usize;
     let p95_idx = ((n as f64) * 0.95) as usize;
-    Some((n, sorted[0], sorted[p50_idx], sorted[p95_idx], sorted[n - 1]))
+    Some((
+        n,
+        sorted[0],
+        sorted[p50_idx],
+        sorted[p95_idx],
+        sorted[n - 1],
+    ))
 }
 
 /// Per-phase cost accumulator: total micros + call count, keyed by a stable
@@ -102,9 +108,7 @@ pub(crate) fn print_phase_report() {
     }
     for (name, (total_us, count)) in m.iter() {
         let avg_us = total_us / *count as u128;
-        println!(
-            "[kb-gui] phase {name}: total={total_us}us calls={count} avg={avg_us}us"
-        );
+        println!("[kb-gui] phase {name}: total={total_us}us calls={count} avg={avg_us}us");
     }
 }
 

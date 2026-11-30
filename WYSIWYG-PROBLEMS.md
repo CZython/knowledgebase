@@ -32,13 +32,20 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done.
   frames (~300 ms) — that is an *inspection* artifact, not user cost. Timing
   to the `Done` reply (the frame with the keystroke already painted) is the
   honest measure.
-- [ ] A4 — Remove (or gate behind `phase_profile_enabled()`) the transient
-  phase-profiling timers in `block_edit` / `md` / `app`. Currently behind
-  `phase_profile_enabled()` in `block_edit.rs` (`be:whole loop` at line 274);
-  confirm every `record_phase_us` / `phase_profile_enabled` site is gated, and
-  drop the now-unused statics in `main.rs`.
-- [ ] A5 — Fix the pre-existing clippy `redundant_locals` at
-  `fps_benchmark.rs:240` (binding `line` redefined at :235).
+- [x] A4 — Remove (or gate behind `phase_profile_enabled()`) the transient
+  phase-profiling timers in `block_edit` / `md` / `app`. Verified: every
+  `record_phase_us` call site (block_edit.rs:274, md.rs:171–211, app.rs:242,
+  271–272) is already gated behind `phase_profile_enabled()`; all five
+  `main.rs` helpers (`record_phase_us`, `phase_profile_enabled`,
+  `arm_phase_profile`, `print_phase_report`, `PHASE_TIMINGS`) have live
+  callers (armed via `--frame-times` at main.rs:235, printed at :300), so
+  none are dead — nothing to drop.
+- [x] A5 — Fixed the clippy `redundant_locals` at `fps_benchmark.rs:240`
+  (removed the `let line = line;` identity rebind; the comment moved onto its
+  own line). Same commit also applied `cargo fmt`, which reflowed ~15
+  multi-line expressions across `main.rs`, `block_edit.rs`,
+  `fps_benchmark.rs`, `interaction_latency.rs` — this is what was failing the
+  CI `cargo fmt --check` gate on PR #32.
 
 ---
 
