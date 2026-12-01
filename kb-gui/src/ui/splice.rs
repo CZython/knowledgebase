@@ -33,17 +33,17 @@ pub enum BlockKind {
     /// A simple (tight, single-line, marker-only) list. `plain_text` is the
     /// item texts joined by `\n`; re-serialization re-applies `marker` to
     /// every line. `ordered` lists re-number from `start`. `tasks` carries,
-    /// per item, the task-list checkbox state (BUG 2): if the vector is empty
-    /// the list is a plain (non-task) list; otherwise it is a *checklist* and
-    /// each line is re-emitted as `- [ ] /- [x] text` using the corresponding
-    /// `tasks` entry (a plain `bullet_char` for items whose `tasks` entry is
-    /// `false`). The field is empty for non-task lists so a plain list's
-    /// serialization is byte-identical to the pre-checklist behaviour.
+    /// per item, the task-list marker char (B1): if the vector is empty the
+    /// list is a plain (non-task) list; otherwise it is a *checklist* and each
+    /// line is re-emitted as `- [<c>] text` using the corresponding `tasks`
+    /// entry (the exact char from the source, including non-GFM markers
+    /// like `[i]`, `[?]`). Items in `tasks == None` (plain items in a mixed
+    /// list) get no checkbox prefix at all.
     List {
         ordered: bool,
         start: u64,
         bullet_char: char,
-        tasks: Vec<bool>,
+        tasks: Vec<Option<char>>,
     },
 }
 
@@ -149,7 +149,7 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
     // match against the source, and the per-item task state (BUG 2) so a
     // checklist round-trips verbatim.
     let mut texts: Vec<String> = Vec::with_capacity(items.len());
-    let mut tasks: Vec<bool> = Vec::with_capacity(items.len());
+    let mut tasks: Vec<Option<char>> = Vec::with_capacity(items.len());
     let mut any_task = false;
     for &i in &items {
         match &doc.blocks[i] {
@@ -159,11 +159,9 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
                 children,
             } if children.is_empty() => {
                 texts.push(flat_text(inlines));
-                if let Some(state) = task {
-                    tasks.push(*state);
+                tasks.push(*task);
+                if task.is_some() {
                     any_task = true;
-                } else {
-                    tasks.push(false);
                 }
             }
             _ => return None,
@@ -358,22 +356,19 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
                 .map(|l| l.trim_end())
                 .filter(|l| !l.trim().is_empty())
                 .collect();
-            // BUG 2: `tasks` non-empty → checklist. Each non-empty line gets
-            // the checkbox prefix from the per-item state, defaulting to
-            // unchecked (`false`) for lines added beyond the original item
-            // count. `tasks` empty → plain list, byte-identical to the
-            // pre-checklist serialization.
+            // B1: `tasks` non-empty → checklist. Each line's checkbox
+            // prefix is the exact char carried in the IR (the user's
+            // source marker — GFM or non-GFM). Items past the original
+            // count are emitted as `[ ]` (unchecked). `tasks` empty →
+            // plain list, byte-identical to pre-checklist.
             let is_task = !tasks.is_empty();
             let boxed = |k: usize| -> String {
-                if is_task {
-                    let x = if tasks.get(k).copied().unwrap_or(false) {
-                        'x'
-                    } else {
-                        ' '
-                    };
-                    format!(" [{x}]")
-                } else {
-                    String::new()
+                if !is_task {
+                    return String::new();
+                }
+                match tasks.get(k).copied().flatten() {
+                    Some(c) => format!(" [{c}]"),
+                    None => " [ ]".to_string(),
                 }
             };
             if *ordered {
@@ -738,7 +733,7 @@ mod tests {
         assert_eq!(list.plain_text, "a link\nplain");
     }
 
-    /// §8.6 identity round-trip (BUG 2): a *task* list (checklist) is
+    /// §8.6 identity round-trip (BUG 2 / B1): a *task* list (checklist) is
     /// splicable — items with `task: Some` are accepted. Splicing it back with
     /// its own content must reproduce the body byte-for-byte, including the
     /// `- [ ]` / `- [x]` checkbox prefixes.
@@ -765,7 +760,7 @@ mod tests {
             ordered: false,
             start: 1,
             bullet_char: '-',
-            tasks: vec![false, true, false],
+            tasks: vec![Some(' '), Some('x'), Some(' ')],
         };
         assert_eq!(
             serialize_block(&kind, "todo\ndone\nthird"),
@@ -776,7 +771,7 @@ mod tests {
             ordered: true,
             start: 1,
             bullet_char: ' ',
-            tasks: vec![false, true],
+            tasks: vec![Some(' '), Some('x')],
         };
         assert_eq!(
             serialize_block(&ordered, "one\ntwo"),
@@ -791,6 +786,33 @@ mod tests {
             tasks: Vec::new(),
         };
         assert_eq!(serialize_block(&plain, "a\nb"), "- a\n- b");
+    }
+
+    /// B1: non-GFM markers round-trip verbatim through serialize.
+    #[test]
+    fn checklist_serializes_non_gfm_markers() {
+        let kind = BlockKind::List {
+            ordered: false,
+            start: 1,
+            bullet_char: '-',
+            tasks: vec![Some('i'), Some('?'), Some(' '), Some('-')],
+        };
+        assert_eq!(
+            serialize_block(&kind, "a\nb\nc\nd"),
+            "- [i] a\n- [?] b\n- [ ] c\n- [-] d"
+        );
+    }
+
+    /// B1: the `X` (uppercase) marker round-trips to its source char.
+    #[test]
+    fn checklist_serializes_upper_x_marker() {
+        let kind = BlockKind::List {
+            ordered: false,
+            start: 1,
+            bullet_char: '-',
+            tasks: vec![Some('X')],
+        };
+        assert_eq!(serialize_block(&kind, "done"), "- [X] done");
     }
 
     /// A *loose* list (a paragraph per item, with a blank line between items)

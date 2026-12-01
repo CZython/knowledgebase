@@ -209,6 +209,35 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             continue;
         };
         splicable_pos += 1;
+        // B1: a splicable List with ≥1 task item (GFM or non-GFM) is a
+        // *checklist*. Render it with `paint_checklist` so the user can click
+        // a checkbox directly (which commits the toggle immediately) or click
+        // the item text (which enters edit mode as before). Without this
+        // branch, the checklist would be a non-interactive TextEdit and the
+        // special markers `[i]`/`[?]`/`[-]`/`[~]` would be inert.
+        if matches!(edit.kind, BlockKind::List { .. }) && is_checklist(&doc, idx) {
+            // In edit mode (user clicked item text last frame): drop through
+            // to the generic TextEdit path below so the user can edit the
+            // plain list text. `commit_block` re-serializes the list using
+            // the (re-parsed, up-to-date) `tasks` field, preserving any
+            // previously-committed toggles.
+            if editing != Some(splicable_pos - 1) {
+                // Read mode: paint the per-item checkbox glyphs. A click on
+                // the box toggles in place; a click on the item text requests
+                // edit mode (next frame will drop through to TextEdit).
+                let out = {
+                    let mut handler = link_handler(app);
+                    render::paint_checklist(ui, &doc, idx, &mut handler)
+                };
+                if let Some(k) = out.toggled {
+                    commit_checklist_toggle(app, &prefix, &md_body, edit, k);
+                }
+                if out.edit_requested {
+                    app.state_mut().wysiwyg_editing = Some(splicable_pos - 1);
+                }
+                continue;
+            }
+        }
         if editing == Some(splicable_pos - 1) {
             // EDIT MODE: text field commits on change. `Escape` exits back
             // to read mode (a common affordance for WYSIWYG editors).
@@ -274,6 +303,57 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     if crate::phase_profile_enabled() {
         crate::record_phase_us("be:whole loop (render+derive)", loop0.elapsed().as_micros());
     }
+}
+
+/// True if the splicable `Block::List` at `list_idx` in `doc` is a checklist
+/// (≥1 item with a `task` marker — GFM or non-GFM). The renderer's generic
+/// `paint_list_item` treats such items as inert text labels; only this
+/// checklist path (B1) exposes the clickable boxes.
+fn is_checklist(doc: &md::Doc, list_idx: usize) -> bool {
+    let Some(md::Block::List { items, .. }) = doc.blocks.get(list_idx) else {
+        return false;
+    };
+    items.iter().any(|&i| {
+        matches!(
+            doc.blocks.get(i),
+            Some(md::Block::ListItem { task: Some(_), .. })
+        )
+    })
+}
+
+/// Commit a single-item checkbox toggle on a checklist. The user clicked the
+/// box on item `k`; we toggle its marker char (per `md::toggle_task`), splice
+/// the whole list back, and mark the page dirty.
+///
+/// The IR in `edit.kind` is `BlockKind::List { tasks, .. }`; `tasks[k]` is
+/// the marker char to toggle (or `None` if the item had no marker — in
+/// which case the click was on a non-task item and we no-op). Items past the
+/// original `tasks` count (new items added by the user) get the default
+/// `[ ]` marker on serialization, so they never reach this function.
+fn commit_checklist_toggle(app: &mut App, prefix: &str, md_body: &str, edit: &BlockEdit, k: usize) {
+    let mut new_kind = edit.kind.clone();
+    let BlockKind::List { tasks, .. } = &mut new_kind else {
+        return;
+    };
+    let Some(Some(c)) = tasks.get(k) else {
+        return;
+    };
+    let toggled = md::toggle_task(*c);
+    if toggled == *c {
+        return; // special marker: nothing to toggle.
+    }
+    tasks[k] = Some(toggled);
+    let mut e = edit.clone();
+    e.kind = new_kind;
+    let new_md_body = splice(md_body, &e);
+    if new_md_body == *md_body {
+        return;
+    }
+    let new_body = format!("{prefix}{new_md_body}");
+    if let Some(slot) = app.state_mut().open_page.as_mut() {
+        slot.body = Some(new_body);
+    }
+    app.mark_unsaved();
 }
 
 /// Build the link-click handler for a paint pass: a link whose href resolves
@@ -605,6 +685,99 @@ mod tests {
                 .as_deref(),
             Some("- one\n- three-new\n\ntail\n")
         );
+    }
+
+    /// B1: a checklist (`- [ ] todo` / `- [x] done`) is detected as a
+    /// checklist (so the paint loop routes it through `paint_checklist`, not
+    /// the TextEdit branch).
+    #[test]
+    fn is_checklist_detects_gfm_and_non_gfm() {
+        let body = "- [ ] todo\n- [x] done\n- [i] in-progress\n";
+        let doc = md::parse(body);
+        let list_idx = doc.root[0];
+        assert!(is_checklist(&doc, list_idx), "B1 checklist not detected");
+
+        // A plain (non-task) list must NOT be marked a checklist.
+        let body2 = "- a\n- b\n";
+        let doc2 = md::parse(body2);
+        assert!(
+            !is_checklist(&doc2, doc2.root[0]),
+            "plain list is not a checklist"
+        );
+    }
+
+    /// B1: toggling the marker of a `[ ]` item commits a span-isolated splice
+    /// that flips the marker character in place (the rest of the line/body is
+    /// byte-identical).
+    #[test]
+    fn checklist_toggle_commits_span_isolated() {
+        let body = "# T\n\n- [ ] todo\n- [x] done\n\ntail\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let list_idx = doc
+            .root
+            .iter()
+            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
+            .expect("a list");
+        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
+            .expect("splicable checklist");
+        let r = list_edit.body_range.clone();
+        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 0);
+        let new_body = app
+            .state()
+            .open_page
+            .as_ref()
+            .unwrap()
+            .body
+            .as_deref()
+            .unwrap();
+        // Only item 0's marker char changed: `[ ]` → `[x]`.
+        assert_eq!(new_body, "# T\n\n- [x] todo\n- [x] done\n\ntail\n");
+        assert!(new_body.starts_with(&body[..r.start]), "prefix changed");
+        assert!(new_body.ends_with(&body[r.end..]), "suffix changed");
+    }
+
+    /// B1: clicking a *special* marker (`[i]`) is a no-op (the user agreed
+    /// those markers are display-only, never toggleable).
+    #[test]
+    fn checklist_toggle_special_marker_noop() {
+        let body = "- [i] in-progress\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let list_idx = doc
+            .root
+            .iter()
+            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
+            .expect("a list");
+        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
+            .expect("splicable checklist");
+        let before = app.state().open_page.as_ref().unwrap().body.clone();
+        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 0);
+        let after = app.state().open_page.as_ref().unwrap().body.clone();
+        assert_eq!(before, after, "special marker should not toggle");
+    }
+
+    /// B1: a plain list (no task markers) has `tasks` empty in the IR, so a
+    /// checkbox click on item 0 is a no-op (no `Some(c)` at index 0).
+    #[test]
+    fn checklist_toggle_on_plain_item_noop() {
+        let body = "- [ ] task\n- plain no-marker\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let list_idx = doc
+            .root
+            .iter()
+            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
+            .expect("a list");
+        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
+            .expect("splicable checklist");
+        let before = app.state().open_page.as_ref().unwrap().body.clone();
+        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 1);
+        let after = app.state().open_page.as_ref().unwrap().body.clone();
+        assert_eq!(before, after, "non-task item should not toggle");
     }
 
     /// Typing into a heading widget commits a span-isolated splice: the heading

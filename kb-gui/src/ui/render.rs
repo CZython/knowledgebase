@@ -384,8 +384,9 @@ fn paint_list_item<H: FnMut(&str) -> bool + ?Sized>(
         return;
     };
     let marker = match (task, number) {
-        (Some(true), _) => "☑".to_string(),
-        (Some(false), _) => "☐".to_string(),
+        (Some(c), _) if *c == 'x' || *c == 'X' => "☑".to_string(),
+        (Some(c), _) if md::is_special_marker(*c) => format!("[{c}] "),
+        (Some(_), _) => "☐".to_string(),
         (None, Some(n)) => format!("{n}. "),
         (None, None) => "• ".to_string(),
     };
@@ -410,6 +411,113 @@ fn paint_list_item<H: FnMut(&str) -> bool + ?Sized>(
         });
     }
     ui.add_space(4.0);
+}
+
+/// The outcome of one paint pass of a *checklist* (a list with ≥1 task item,
+/// painted by [`paint_checklist`]): which (if any) item received a
+/// checkbox-click (the task should toggle) and/or a text-click (the user
+/// wants to edit the list). `toggled` is the 0-based item index; an item
+/// with a non-GFM marker (`[i]`, `[?]`, `[-]`, `[~]`) is non-clickable —
+/// the caller will NOT receive it as `toggled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChecklistInteraction {
+    /// 0-based item index the user clicked the checkbox on, or `None`.
+    pub toggled: Option<usize>,
+    /// `true` if the user clicked the item's text (requesting edit mode).
+    pub edit_requested: bool,
+}
+
+/// Paint a top-level `Block::List` as a **checklist**: toggleable checkboxes
+/// (GFM `[ ]`/`[x]`/`[X]`) plus display-only framed glyphs for the non-GFM
+/// markers (`[i]`, `[?]`, `[-]`, `[~]` per B1). The caller inspects the
+/// returned [`ChecklistInteraction`] and decides whether to toggle an item or
+/// enter edit mode.
+///
+/// Unlike the generic `paint_list_item` fallback (which paints checkboxes as
+/// weak text labels), this pass registers real click targets on each
+/// item-rect, so the WYSIWYG layer can distinguish "user clicked a
+/// checkbox" from "user clicked the item to edit it".
+pub fn paint_checklist<H: FnMut(&str) -> bool + ?Sized>(
+    ui: &mut egui::Ui,
+    doc: &Doc,
+    list_idx: usize,
+    handler: &mut H,
+) -> ChecklistInteraction {
+    let mut out = ChecklistInteraction::default();
+    let Some(Block::List { items, .. }) = doc.blocks.get(list_idx) else {
+        return out;
+    };
+    for (i, &item_idx) in items.iter().enumerate() {
+        let Some(Block::ListItem { task, inlines, .. }) = doc.blocks.get(item_idx) else {
+            continue;
+        };
+        // Weak framed glyph: GFM `[ ]/x/X` → ☐/☑; non-GFM special marker
+        // (`i`/`?`/`-`/`~`) → framed char `[c]`; plain → bullet `•`.
+        let box_glyph = match task {
+            Some('x') | Some('X') => "☑".to_string(),
+            Some(' ') => "☐".to_string(),
+            Some(c) if md::is_special_marker(*c) => format!("[{c}]"),
+            Some(_) => "☐".to_string(),
+            None => "•".to_string(),
+        };
+        // Paint the box glyph in its own scope (to capture a tight rect for
+        // the toggle hit-target) alongside the item's *rich* inline text.
+        let mut box_rect: Option<egui::Rect> = None;
+        let item_scope = ui.scope(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let b = ui.scope(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(box_glyph).weak()));
+                });
+                box_rect = Some(b.response.rect);
+                if !inlines.is_empty() {
+                    paint_inline_row(ui, inlines, 0.0, handler);
+                }
+            });
+        });
+        let item_rect = item_scope.response.rect;
+
+        // Item-text click target = "enter edit mode". Registered BEFORE the
+        // box target (below); the box is registered last, so on the (only)
+        // point where the two hit-targets overlap — the box's leading-edge
+        // sub-rect — the box wins the egui same-rect tie-break (last painted
+        // = topmost). Clicks on the rest of the row (text area) hit the item.
+        let item_clickable = ui.interact(
+            item_rect,
+            ui.make_persistent_id(("checklist_item", list_idx, i)),
+            egui::Sense::click(),
+        );
+        if item_clickable.clicked() {
+            out.edit_requested = true;
+        }
+        if item_clickable.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        // Toggle target (GFM markers only — special markers are display-only
+        // per B1). Registered AFTER the item target so it wins the overlap.
+        if matches!(task, Some(' ') | Some('x') | Some('X')) {
+            if let Some(br) = box_rect {
+                let box_clickable = ui.interact(
+                    br,
+                    ui.make_persistent_id(("checklist_box", list_idx, i)),
+                    egui::Sense::click(),
+                );
+                if box_clickable.clicked() {
+                    out.toggled = Some(i);
+                    // The box-clickable and the item-clickable both register
+                    // a click on the same point (egui `Ui::interact` does not
+                    // exclusive-claim a rect). Suppress the redundant
+                    // `edit_requested` so the commit layer toggles the marker
+                    // and does NOT also repoint the WYSIWYG edit target.
+                    out.edit_requested = false;
+                }
+                if box_clickable.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+        ui.add_space(2.0);
+    }
+    out
 }
 
 fn paint_table(
@@ -503,6 +611,19 @@ mod tests {
         egui::__run_test_ui(|ui| {
             ui.vertical(|ui| {
                 paint_doc_with(ui, &doc, &mut h);
+            });
+        });
+    }
+
+    #[test]
+    fn paint_checklist_gfm_and_non_gfm() {
+        let doc = md::parse("- [ ] a\n- [x] b\n- [i] c\n- [?] d\n- [-] e\n- [~] f\n- [X] g");
+        let mut h = no_link();
+        egui::__run_test_ui(|ui| {
+            ui.vertical(|ui| {
+                let list_idx = doc.root[0];
+                let out = paint_checklist(ui, &doc, list_idx, &mut h);
+                assert_eq!(out, ChecklistInteraction::default());
             });
         });
     }
