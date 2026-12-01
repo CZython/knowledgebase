@@ -63,8 +63,10 @@ pub enum Block {
         items: Vec<usize>,
     },
     ListItem {
-        /// `Some(true)` checked / `Some(false)` unchecked / `None` plain.
-        task: Option<bool>,
+        /// The task-list marker character, if present:
+        /// `' '` = unchecked, `'x'` = checked, or a non-GFM marker
+        /// (`'i'`, `'?'`, `'-'`, `'~'`). `None` = plain list item.
+        task: Option<char>,
         /// Direct inline content (tight list items emit inlines directly under
         /// the item with no Paragraph wrapper). Empty for loose items, whose
         /// text lives in `Paragraph` children instead.
@@ -256,37 +258,66 @@ impl Block {
 /// the line is not a top-level list item marker.
 pub fn list_item_text_from_line(line: &str) -> Option<String> {
     let t = line.trim_start();
-    if let Some(r) = t.strip_prefix("- [ ] ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("- [x] ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("- [X] ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("* [ ] ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("* [x] ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("- ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("* ") {
-        return Some(r.to_string());
-    }
-    if let Some(r) = t.strip_prefix("+ ") {
-        return Some(r.to_string());
-    }
-    if let Some(pos) = t.find(". ") {
+    // Peel off the bullet (`-`/`*`/`+`) or ordered (`N.`) prefix, leaving the
+    // item body (which may itself begin with a `[c] ` task marker).
+    let rest = if let Some(r) = t.strip_prefix(['-', '*', '+']) {
+        let r = r.strip_prefix(' ')?;
+        r
+    } else {
+        let pos = t.find(". ")?;
         let prefix = &t[..pos];
-        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(t[pos + 2..].to_string());
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        &t[pos + 2..]
+    };
+    // Optionally strip a single-char task marker `[c] ` (e.g. `- [ ] todo`,
+    // `- [i] in-progress`). A lone `[` is NOT a marker (e.g. a link
+    // `- [a link](url)`) — the closing `]` must sit exactly one char in.
+    if let Some((_, after)) = task_marker_prefix(rest) {
+        return Some(after.to_string());
+    }
+    Some(rest.to_string())
+}
+
+/// Match a single-char task-list marker `[c] ` at the start of a list item's
+/// body (the text after the bullet/number prefix). Returns the marker char and
+/// the remainder, or `None` if the prefix is not a marker.
+///
+/// A lone `[` is *not* a marker — the closing `]` must sit exactly one char in
+/// so that `- [a link](url)` (a link) is not mistaken for `- [a link] (url)`.
+pub(crate) fn task_marker_prefix(s: &str) -> Option<(char, &str)> {
+    let b = s.as_bytes();
+    // `[x] ` = 4 bytes: `[`, x, `]`, space. `x` may be any single char.
+    if b.len() >= 4 && b[0] == b'[' && b[2] == b']' && b[3] == b' ' {
+        let c = b[1] as char;
+        return Some((c, &s[4..]));
     }
     None
+}
+
+/// True if `c` is one of the non-GFM special task markers the user agreed are
+/// *display-only* (not clickable-toggleable): in-progress / unclear / blocked /
+/// custom glyphs. `' '`, `'x'`, `'X'` are GFM and DO toggle.
+pub fn is_special_marker(c: char) -> bool {
+    matches!(c, 'i' | '?' | '-' | '~')
+}
+
+/// Return the toggled task marker. Space ↔ x; `X` → space; special markers
+/// (`i`/`?`/`-`/`~`) never toggle (they are display-only); any other char is
+/// treated as "unchecked" and toggles to `x`.
+pub fn toggle_task(c: char) -> char {
+    match c {
+        ' ' => 'x',
+        'x' => ' ',
+        'X' => ' ',
+        other if is_special_marker(other) => other,
+        other => {
+            // Non-GFM, non-special: treat as unchecked → checked.
+            let _ = other;
+            'x'
+        }
+    }
 }
 
 /// Each line of `body` as `(byte_offset_of_line_start, &str)`, where the
@@ -609,7 +640,7 @@ pub fn parse(md: &str) -> Doc {
             Event::TaskListMarker(checked) => {
                 for &i in stack.iter().rev() {
                     if let Block::ListItem { task, .. } = doc.blocks.get_mut(i).expect("item") {
-                        *task = Some(checked);
+                        *task = Some(if checked { 'x' } else { ' ' });
                         break;
                     }
                 }
@@ -735,7 +766,84 @@ pub fn parse(md: &str) -> Doc {
         }
     }
 
+    extract_non_gfm_task_markers(&mut doc);
     doc
+}
+
+/// After `pulldown-cmark`'s task-list pass (which only recognises GFM's
+/// `[ ]` / `[x]` / `[X]`), walk every `ListItem` that is *still* untagged and
+/// scan its inlines for a leading `[<c>] ` where `<c>` is any single character
+/// other than the GFM set. Strip those 4 chars (which may be split across
+/// multiple `Inline::Text` leaves if the source was a multi-line tight item)
+/// and tag the item with its marker char. This is what lets the WYSIWYG
+/// surface show a clickable glyph for special markers (`[i]`, `[?]`, `[-]`,
+/// `[~]`) while still preserving their character through the round-trip.
+fn extract_non_gfm_task_markers(doc: &mut Doc) {
+    for block in doc.blocks.iter_mut() {
+        let Block::ListItem { task, inlines, .. } = block else {
+            continue;
+        };
+        if task.is_some() {
+            continue;
+        }
+        // pulldown-cmark may split the leading run into multiple `Text`
+        // inlines (e.g. `Text("[") + Text("i") + Text("]") + Text(" ")`),
+        // so concatenate the leading text leaves until the marker candidate
+        // either matches or is ruled out.
+        let mut prefix: String = String::new();
+        let mut leaves_consumed: usize = 0;
+        for leaf in inlines.iter() {
+            if let Inline::Text(t) = leaf {
+                prefix.push_str(t);
+                leaves_consumed += 1;
+                // Stop extending once we have 4 chars — enough to decide
+                // whether the prefix is a `[c] ` marker.
+                if prefix.len() >= 4 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some((c, _rest)) = task_marker_prefix(&prefix) else {
+            continue;
+        };
+        if c == ' ' || c == 'x' || c == 'X' {
+            // GFM territory — already handled by the TaskListMarker event (or
+            // a degenerate document) and must not be re-stripped here.
+            continue;
+        }
+        // Rebuild `inlines` minus the 4-char marker prefix, consuming up to
+        // 4 chars from the leading `Text` leaves (only the same set that was
+        // concatenated into `prefix`).
+        let mut rebuilt: Vec<Inline> = Vec::new();
+        let mut budget: usize = 4;
+        for (k, leaf) in inlines.iter().enumerate() {
+            if k >= leaves_consumed {
+                rebuilt.push(leaf.clone());
+                continue;
+            }
+            match leaf {
+                Inline::Text(t) => {
+                    if budget == 0 {
+                        if !t.is_empty() {
+                            rebuilt.push(Inline::Text(t.to_string()));
+                        }
+                        continue;
+                    }
+                    let take = std::cmp::min(budget, t.len());
+                    budget -= take;
+                    let after = &t[take..];
+                    if !after.is_empty() {
+                        rebuilt.push(Inline::Text(after.to_string()));
+                    }
+                }
+                other => rebuilt.push(other.clone()),
+            }
+        }
+        *inlines = rebuilt;
+        *task = Some(c);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -885,16 +993,66 @@ mod tests {
                 assert!(!ordered);
                 assert_eq!(items.len(), 2);
                 match &d.blocks[items[0]] {
-                    Block::ListItem { task, .. } => assert_eq!(task, &Some(false)),
+                    Block::ListItem { task, .. } => assert_eq!(task, &Some(' ')),
                     other => panic!("expected item, got {other:?}"),
                 }
                 match &d.blocks[items[1]] {
-                    Block::ListItem { task, .. } => assert_eq!(task, &Some(true)),
+                    Block::ListItem { task, .. } => assert_eq!(task, &Some('x')),
                     other => panic!("expected item, got {other:?}"),
                 }
             }
             other => panic!("expected list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_gfm_task_markers_are_extracted() {
+        let d = parse("- [i] in-progress\n- [?] pending-check\n- [-] blocked\n- [~] other");
+        assert_eq!(d.root.len(), 1);
+        match &d.blocks[d.root[0]] {
+            Block::List { items, .. } => {
+                assert_eq!(items.len(), 4);
+                let want = ['i', '?', '-', '~'];
+                for (i, &want_c) in want.iter().enumerate() {
+                    match &d.blocks[items[i]] {
+                        Block::ListItem { task, inlines, .. } => {
+                            assert_eq!(task, &Some(want_c), "item {i}");
+                            let flat = flat_text(inlines);
+                            assert!(
+                                !flat.contains('[') && !flat.contains(']'),
+                                "item {i} inlines still carry brackets: {flat:?}"
+                            );
+                        }
+                        other => panic!("expected item, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_special_marker_table() {
+        assert!(is_special_marker('i'));
+        assert!(is_special_marker('?'));
+        assert!(is_special_marker('-'));
+        assert!(is_special_marker('~'));
+        assert!(!is_special_marker(' '));
+        assert!(!is_special_marker('x'));
+        assert!(!is_special_marker('X'));
+        assert!(!is_special_marker('a'));
+    }
+
+    #[test]
+    fn toggle_task_semantics() {
+        assert_eq!(toggle_task(' '), 'x');
+        assert_eq!(toggle_task('x'), ' ');
+        assert_eq!(toggle_task('X'), ' ');
+        assert_eq!(toggle_task('i'), 'i');
+        assert_eq!(toggle_task('?'), '?');
+        assert_eq!(toggle_task('-'), '-');
+        assert_eq!(toggle_task('~'), '~');
+        assert_eq!(toggle_task('a'), 'x');
     }
 
     #[test]
