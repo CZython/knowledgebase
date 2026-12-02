@@ -85,22 +85,15 @@ pub fn compute_resolution(body: &str) -> WysiwygResolution {
     let (prefix, md_body) = split_frontmatter(body);
     let doc = md::parse(&md_body);
     let edits = splicible_root_blocks(&doc, &md_body);
-    // Splicable map: a block is splicable iff it is one of the splicable kinds
-    // AND it has a resolvable span in the body (matches `splicible_root_blocks`
-    // exactly, so the paint loop's splicable-subset counter stays in lockstep
-    // with `edits`).
+    // Splicable map: a block is splicable iff `edits` has at least one entry
+    // for it (either a single root edit, or ≥1 sub-unit for B2 containers —
+    // loose list / quote / table). This is the single source of truth for
+    // "this block has an editable representation", so the paint loop can
+    // consult a `Vec<bool>` without re-solving a span (the A1 cache hit path)
+    // AND without re-grouping the `edits` list.
     let mut splicable = vec![false; doc.blocks.len()];
-    for &idx in &doc.root {
-        let sp = match doc.blocks.get(idx) {
-            Some(
-                md::Block::Heading { .. } | md::Block::Paragraph { .. } | md::Block::Code { .. },
-            ) => doc.blocks[idx].range(&md_body).is_some(),
-            Some(md::Block::List { .. }) => {
-                super::splice::tight_list_span_for(&doc, &md_body, idx).is_some()
-            }
-            _ => false,
-        };
-        splicable[idx] = sp;
+    for e in &edits {
+        splicable[e.root_idx] = true;
     }
     WysiwygResolution {
         body: body.to_string(),
@@ -168,63 +161,50 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         return;
     }
 
-    // Walk the root blocks in order. For splicable blocks, decide which
-    // sub-state applies:
-    //   * If the user is editing position `pos` in the splicable subset and
-    //     *this* block is at that position → render a TextEdit.
-    //   * Otherwise → render the rich read-only view, wrapping it in a
-    //     `ui.scope` + `Response::interact(Sense::click())` so a click
-    //     enters edit mode for this block.
+    // Walk the root blocks in order. For each splicable block, the cached
+    // resolution gives a consecutive run of `BlockEdit`s (one for a root edit,
+    // or several for B2 container sub-units). We group edits by `root_idx`
+    // using `take_while` (they are consecutive — `splicible_root_blocks`
+    // iterates `doc.root` in order and appends per-block).
     //
-    // `edits` preserves document order over the splicable subset, so a
-    // running counter tracks which splicable-subset position we're on.
-    //
-    // `wysiwyg_editing` is snapshotted ONCE at the top of the paint pass. The
-    // commit path may update it mid-loop (a split repoints focus to `pos + 1`),
-    // but we must NOT re-read it per-iteration: doing so would paint *two*
-    // edit-mode fields in the same frame (the old block, painted before the
-    // commit, plus the repointed block, painted after it). Snapshotting keeps
-    // exactly one active edit field per frame; the repointed block takes over
-    // on the *next* frame (and grabs focus there — see `paint_widget`).
+    // `wysiwyg_editing` is a flat index into `edits`. It is snapshotted ONCE
+    // at the top of the paint pass (same anti-two-fields rule as before).
     let editing = app.state().wysiwyg_editing;
-    let mut splicable_pos: usize = 0;
+    let mut edit_pos: usize = 0;
     let loop0 = std::time::Instant::now();
     for &idx in &doc.root {
-        // Splicibility is precomputed in the cached [WysiwygResolution] (the
-        // `splicable` map, aligned to `doc.blocks`), so the loop consults a
-        // `Vec<bool>` instead of re-solving a byte-range per block per frame.
-        //
-        // This replaces the per-block `splicable = match block { Heading|Paragraph|Code => block.range(), List => tight_list_span_for() }`
-        // which was O(n²) at 15 ms/frame (the `be:loop splicible-derive` timer).
         let splicable = *splicable.get(idx).unwrap_or(&false);
         if !splicable {
             let mut handler = link_handler(app);
             render::paint_single_with(ui, &doc, idx, &mut handler);
             continue;
         }
-        let Some(edit) = edits.get(splicable_pos) else {
+        // Consecutive edits for this root block.
+        let sub_positions: Vec<usize> = (edit_pos..)
+            .take_while(|&p| p < edits.len() && edits[p].root_idx == idx)
+            .collect();
+        if sub_positions.is_empty() {
             let mut handler = link_handler(app);
             render::paint_single_with(ui, &doc, idx, &mut handler);
-            splicable_pos += 1;
             continue;
-        };
-        splicable_pos += 1;
-        // B1: a splicable List with ≥1 task item (GFM or non-GFM) is a
-        // *checklist*. Render it with `paint_checklist` so the user can click
-        // a checkbox directly (which commits the toggle immediately) or click
-        // the item text (which enters edit mode as before). Without this
-        // branch, the checklist would be a non-interactive TextEdit and the
-        // special markers `[i]`/`[?]`/`[-]`/`[~]` would be inert.
-        if matches!(edit.kind, BlockKind::List { .. }) && is_checklist(&doc, idx) {
-            // In edit mode (user clicked item text last frame): drop through
-            // to the generic TextEdit path below so the user can edit the
-            // plain list text. `commit_block` re-serializes the list using
-            // the (re-parsed, up-to-date) `tasks` field, preserving any
-            // previously-committed toggles.
-            if editing != Some(splicable_pos - 1) {
-                // Read mode: paint the per-item checkbox glyphs. A click on
-                // the box toggles in place; a click on the item text requests
-                // edit mode (next frame will drop through to TextEdit).
+        }
+        edit_pos += sub_positions.len();
+
+        if sub_positions.iter().all(|&p| edits[p].sub_index > 0) {
+            // B2 container: per-sub-unit rendering (loose list / quote / table).
+            paint_container(
+                ui, app, &prefix, &md_body, &edits, &sub_positions, editing,
+            );
+        } else {
+            // Root edit (sub_index == 0): heading / paragraph / code / tight list.
+            let flat_pos = sub_positions[0];
+            let edit = &edits[flat_pos];
+
+            // B1: a splicable List with ≥1 task item is a *checklist*.
+            if matches!(edit.kind, BlockKind::List { .. })
+                && is_checklist(&doc, idx)
+                && editing != Some(flat_pos)
+            {
                 let out = {
                     let mut handler = link_handler(app);
                     render::paint_checklist(ui, &doc, idx, &mut handler)
@@ -233,70 +213,36 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
                     commit_checklist_toggle(app, &prefix, &md_body, edit, k);
                 }
                 if out.edit_requested {
-                    app.state_mut().wysiwyg_editing = Some(splicable_pos - 1);
+                    app.state_mut().wysiwyg_editing = Some(flat_pos);
                 }
                 continue;
             }
-        }
-        if editing == Some(splicable_pos - 1) {
-            // EDIT MODE: text field commits on change. `Escape` exits back
-            // to read mode (a common affordance for WYSIWYG editors).
-            let pre_text = edit.plain_text.clone();
-            let mut text = pre_text.clone();
-            // BUG 3: the field's `id_salt` folds in `wysiwyg_split_gen`, which
-            // the commit path bumps on a split. Because the document reflows
-            // after a split, the *next* frame's `TextEdit` carries a fresh
-            // `id` → egui hands it a brand-new (empty) buffer, so the `\n` we
-            // just consumed out of the field is not re-inserted on the next
-            // keypress. Without this, the stale single-field buffer would
-            // re-feed the consumed newline.
-            let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
-            paint_widget(ui, salt, &mut text, edit);
-            if text != pre_text {
-                commit_block(
-                    app,
-                    &prefix,
-                    &md_body,
-                    &edits,
-                    splicable_pos - 1,
-                    edit,
-                    &text,
-                );
-            }
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                app.state_mut().wysiwyg_editing = None;
-            }
-        } else {
-            // READ MODE: rich-rendered block with a click target overlaid on
-            // exactly the block's rect so the user can enter edit mode by
-            // clicking it.
-            //
-            // `ui.scope` allocates a child rect for the block; the scope's
-            // background is registered with `Sense::hover` (egui default), and
-            // the inner labels inherit `Sense::hover` too. egui's hit-test
-            // tie-breaks same-rect widgets by "last painted = topmost", so the
-            // `labels` beat the scope background for hit-testing. `.interact()`
-            // on the scope background adds `Sense::click` but keeps the background
-            // behind in z-order → it loses the tie-break to the labels.
-            //
-            // The fix: after painting the block, register a *fresh* widget at
-            // the block's rect with `Sense::click` via `Ui::interact`. Because
-            // it is registered last, it wins the hit-test tie-break and the
-            // click is routed to **it** (not to the labels, which don't sense
-            // click at all). This is the same mechanism `Button` uses (its
-            // `id` is registered with `Sense::click` at button-paint time).
-            let inner = {
-                let mut handler = link_handler(app);
-                ui.scope(|ui| render::paint_single_with(ui, &doc, idx, &mut handler))
-            };
-            let block_rect = inner.response.rect;
-            let click_id = ui.make_persistent_id(("block_edit_read", idx));
-            let clickable = ui.interact(block_rect, click_id, egui::Sense::click());
-            if clickable.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if clickable.clicked() {
-                app.state_mut().wysiwyg_editing = Some(splicable_pos - 1);
+
+            if editing == Some(flat_pos) {
+                let pre_text = edit.plain_text.clone();
+                let mut text = pre_text.clone();
+                let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
+                paint_widget(ui, salt, &mut text, edit);
+                if text != pre_text {
+                    commit_block(app, &prefix, &md_body, &edits, flat_pos, edit, &text);
+                }
+                if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+                    app.state_mut().wysiwyg_editing = None;
+                }
+            } else {
+                let inner = {
+                    let mut handler = link_handler(app);
+                    ui.scope(|ui| render::paint_single_with(ui, &doc, idx, &mut handler))
+                };
+                let block_rect = inner.response.rect;
+                let click_id = ui.make_persistent_id(("block_edit_read", idx));
+                let clickable = ui.interact(block_rect, click_id, egui::Sense::click());
+                if clickable.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if clickable.clicked() {
+                    app.state_mut().wysiwyg_editing = Some(flat_pos);
+                }
             }
         }
     }
@@ -400,6 +346,80 @@ fn split_frontmatter(body: &str) -> (String, String) {
     )
 }
 
+/// B2: paint a *container* (loose list, quote, table) whose editable content
+/// is split into per-sub-unit edits (one `BlockEdit` per item / quote line /
+/// table row).
+///
+/// **Read mode** (default): each sub-unit's text is shown as a single-line
+/// `Label` (rich rendering of the whole container is already covered by the
+/// parent read-only fallback when a sub-unit has no edit); a click target is
+/// overlaid on each unit's rect so the user can enter edit mode for *that
+/// specific unit* (not the whole container).
+///
+/// **Edit mode** (`editing == Some(flat_pos)` for one of the sub-units):
+/// only that unit renders as a `TextEdit`; the others render read-only.
+/// Clicking a *different* unit re-targets the edit.
+///
+/// `sub_positions` are flat indices into `edits` (document order). `editing`
+/// is the snapshotted `wysiwyg_editing` flat index (may be out of range for
+/// this container, in which case all units paint read-only).
+fn paint_container(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    prefix: &str,
+    md_body: &str,
+    edits: &[BlockEdit],
+    sub_positions: &[usize],
+    editing: Option<usize>,
+) {
+    for flat_pos in sub_positions {
+        let edit = &edits[*flat_pos];
+        if Some(*flat_pos) == editing {
+            // EDIT MODE for this sub-unit.
+            let pre_text = edit.plain_text.clone();
+            let mut text = pre_text.clone();
+            let salt: (usize, usize) = (edit.root_idx, app.state().wysiwyg_split_gen);
+            paint_widget(ui, salt, &mut text, edit);
+            if text != pre_text {
+                commit(app, prefix, md_body, edit, &text);
+            }
+            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+                app.state_mut().wysiwyg_editing = None;
+            }
+        } else {
+            // READ MODE: show the unit's text (plain, markup-stripped for
+            // list-item / quote-line; verbatim source line for table rows) as
+            // a label; overlay a click target on the label's rect.
+            let inner = ui.scope(|ui| {
+                match edit.kind {
+                    BlockKind::ListItem | BlockKind::QuoteLine => {
+                        if let Some(bp) = edit.source_prefix.as_deref() {
+                            ui.weak(bp);
+                        }
+                        ui.label(&edit.plain_text);
+                    }
+                    _ => {
+                        // TableRow: plain_text is the verbatim source line
+                        // (pipes included). Show it as a code-style label so
+                        // the user can see the table form they are editing.
+                        ui.monospace(&edit.plain_text);
+                    }
+                }
+            });
+            let rect = inner.response.rect;
+            let click_id =
+                ui.make_persistent_id(("block_edit_read_sub", (edit.root_idx, edit.sub_index)));
+            let clickable = ui.interact(rect, click_id, egui::Sense::click());
+            if clickable.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if clickable.clicked() {
+                app.state_mut().wysiwyg_editing = Some(*flat_pos);
+            }
+        }
+    }
+}
+
 /// Route a splicable block to the right `TextEdit`: heading is a single-line
 /// sized field, a paragraph is a wrapping multiline field, and code is a
 /// monospace multiline panel. `desired_width(f32::INFINITY)` fills the
@@ -461,6 +481,26 @@ fn paint_widget(ui: &mut egui::Ui, salt: (usize, usize), text: &mut String, edit
                     .desired_rows(1),
             );
             ui.add_space(8.0);
+        }
+        super::splice::BlockKind::ListItem
+        | super::splice::BlockKind::QuoteLine
+        | super::splice::BlockKind::TableRow => {
+            // B2: a single line inside a container (loose list item, quote
+            // line, table row). The text is the *line's* plain content — for
+            // the list-item / quote-line case that is marker-stripped content
+            // (the prefix re-applies on save via `source_prefix`); for the
+            // table-row case it is the **verbatim source line** (pipes
+            // included, since the B2 per-row decision treats the line as the
+            // editable unit). Render a single-line field that fills the width
+            // of its container (the parent paint path already wraps the
+            // sub-unit in an indented vertical scope, as the renderer does).
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id_salt(salt)
+                    .hint_text("loose list item / quote line / table row")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
         }
     }
 }
@@ -804,5 +844,127 @@ mod tests {
                 .as_deref(),
             Some("# Renamed heading\n\nbody tail\n")
         );
+    }
+
+    /// B2: a document mixing splicable blocks and sub-unit containers (loose
+    /// list + quote + table + heading + code) must paint without panicking —
+    /// the paint_container path runs alongside the existing root-edit path in
+    /// the same loop.
+    #[test]
+    fn paint_mixed_b2_containers_without_panic() {
+        let (mut app, page) = app_page(
+            "# T\n\nloose item one\n\nloose item two\n\n> quote line one\n> quote line two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n",
+        );
+        egui::__run_test_ui(|ui| {
+            ui.vertical(|ui| {
+                paint(ui, &mut app, &page);
+            });
+        });
+    }
+
+    /// B2 paint: a *pure* sub-unit document (a loose list with no other
+    /// splicable content) — the read-mode path renders every sub-unit's
+    /// label; no root-edit widget in the loop.
+    #[test]
+    fn paint_pure_loose_list_is_editable() {
+        let (mut app, page) = app_page("- item one\n\n- item two\n\n- item three\n");
+        assert!(
+            !app.state().wysiwyg_editing.is_some(),
+            "start in read mode"
+        );
+        egui::__run_test_ui(|ui| {
+            ui.vertical(|ui| {
+                paint(ui, &mut app, &page);
+            });
+        });
+    }
+
+    /// B2 commit: editing a *loose list item* via the container commit path
+    /// (the `commit` helper, which the `paint_container` edit-mode branch
+    /// calls) re-applies the `source_prefix` to the single line and splices
+    /// into the body — the sibling items are byte-identical.
+    #[test]
+    fn b2_loose_list_item_commit_via_commit_helper() {
+        let body = "- item one\n\n- item two\n\n- item three\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let item_two = edits
+            .iter()
+            .find(|e| e.plain_text == "item two")
+            .expect("the middle item");
+        commit(&mut app, &prefix, &md_body, item_two, "REPLACED middle");
+        let new_body = app
+            .state()
+            .open_page
+            .as_ref()
+            .expect("page")
+            .body
+            .as_deref()
+            .expect("body")
+            .to_string();
+        assert!(new_body.contains("- item one"), "sibling one changed: {}", new_body);
+        assert!(new_body.contains("- item three"), "sibling three changed: {}", new_body);
+        assert!(new_body.contains("- REPLACED middle"), "replacement missing: {}", new_body);
+        assert!(!new_body.contains("item two"), "old text should be gone: {}", new_body);
+    }
+
+    /// B2 commit: a *quote line* edit re-applies the `> ` prefix and splices
+    /// the single line — siblings are byte-identical.
+    #[test]
+    fn b2_quote_line_commit_via_commit_helper() {
+        let body = "> first\n> second\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let first = edits
+            .iter()
+            .find(|e| e.plain_text == "first")
+            .expect("the first quote line");
+        commit(&mut app, &prefix, &md_body, first, "REPLACED first");
+        let new_body = app
+            .state()
+            .open_page
+            .as_ref()
+            .expect("page")
+            .body
+            .as_deref()
+            .expect("body")
+            .to_string();
+        assert!(new_body.contains("> second"), "sibling changed: {}", new_body);
+        assert!(new_body.contains("> REPLACED first"), "replacement missing: {}", new_body);
+        assert!(!new_body.contains("> first\n"), "old text should be gone: {}", new_body);
+    }
+
+    /// B2 commit: a *table row* edit splices the row's verbatim source line —
+    /// the header, separator, and other rows are byte-identical.
+    #[test]
+    fn b2_table_row_commit_via_commit_helper() {
+        let body = "| Name | Role |\n|---|---|\n| Alice | Eng |\n| Bob | Design |\n";
+        let mut app = app_with_body(body);
+        let (prefix, md_body) = split_frontmatter(body);
+        let doc = md::parse(&md_body);
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let alice = edits
+            .iter()
+            .find(|e| e.plain_text.contains("Alice"))
+            .expect("a row with Alice");
+        let new_line = alice.plain_text.replace("Alice", "Carol");
+        commit(&mut app, &prefix, &md_body, alice, &new_line);
+        let new_body = app
+            .state()
+            .open_page
+            .as_ref()
+            .expect("page")
+            .body
+            .as_deref()
+            .expect("body")
+            .to_string();
+        assert!(new_body.contains("| Name | Role |"), "header changed: {}", new_body);
+        assert!(new_body.contains("| Bob | Design |"), "sibling row changed: {}", new_body);
+        assert!(new_body.contains("Carol"), "new row not present: {}", new_body);
+        assert!(!new_body.contains("Alice"), "old row should be gone: {}", new_body);
     }
 }
