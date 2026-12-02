@@ -219,7 +219,10 @@ fn list_subunits(
 /// first `Paragraph` child's inlines (loose form). `None` for an item that
 /// carries no text (a pure container holding only nested blocks).
 fn item_text(doc: &Doc, item_idx: usize) -> Option<String> {
-    let Block::ListItem { inlines, children, .. } = doc.blocks.get(item_idx)? else {
+    let Block::ListItem {
+        inlines, children, ..
+    } = doc.blocks.get(item_idx)?
+    else {
         return None;
     };
     if !inlines.is_empty() {
@@ -243,10 +246,7 @@ fn item_text(doc: &Doc, item_idx: usize) -> Option<String> {
 /// marker-stripped body via [`super::md::plain_in`] so inline markup (`**`,
 /// backticks, links) on the *source* side lines up with the IR's flattened
 /// text.
-fn item_line_for(
-    lines: &[(usize, &str)],
-    text: &str,
-) -> Option<(usize, String)> {
+fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<(usize, String)> {
     let target = ws_strip(&super::md::plain_in(text));
     if target.is_empty() {
         return None;
@@ -375,8 +375,7 @@ fn table_subunits(
     // the IR stores it as one row's worth of cells, while `rows` is the list
     // of body rows. Unify both into one list so the loop below is uniform
     // (header first, body after).
-    let mut all_rows: Vec<Vec<Vec<crate::ui::md::Inline>>> =
-        Vec::with_capacity(1 + rows.len());
+    let mut all_rows: Vec<Vec<Vec<crate::ui::md::Inline>>> = Vec::with_capacity(1 + rows.len());
     if !header.is_empty() {
         all_rows.push(header.to_vec());
     }
@@ -411,7 +410,9 @@ fn table_row_line_for(
     let target_cells: Vec<String> = cells
         .iter()
         .map(|cells_in_cell| {
-            ws_strip(&super::md::plain_in(&crate::ui::md::flat_text(cells_in_cell)))
+            ws_strip(&super::md::plain_in(&crate::ui::md::flat_text(
+                cells_in_cell,
+            )))
         })
         .collect();
     for (li, (_, line)) in lines.iter().enumerate() {
@@ -434,7 +435,6 @@ fn table_row_line_for(
     }
     None
 }
-
 
 /// `(kind, plain_text, range)` needed to splice it back as one splicable
 /// multi-line block — but *only* when it is a **simple tight list**: every
@@ -709,9 +709,7 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
         // source's own leading marker captured in `source_prefix` at
         // resolve time. `serialize_sub` does this — these variants only need
         // to signal "no kind-specific prefix, apply source_prefix verbatim".
-        BlockKind::ListItem
-        | BlockKind::QuoteLine
-        | BlockKind::TableRow => content.to_string(),
+        BlockKind::ListItem | BlockKind::QuoteLine | BlockKind::TableRow => content.to_string(),
     }
 }
 
@@ -1325,18 +1323,27 @@ mod tests {
         let doc = parse(body);
         let edits = splicible_root_blocks(&doc, body);
         // Edit the *first* sub-unit (line 0).
-        let edit0 = edits
-            .iter()
-            .find(|e| e.sub_index == 1)
-            .expect("sub-unit 1");
+        let edit0 = edits.iter().find(|e| e.sub_index == 1).expect("sub-unit 1");
         let mut e = edit0.clone();
         e.plain_text = "REPLACED first".to_string();
         let out = splice(body, &e);
         // The *second* line must be byte-identical to the source.
-        assert!(out.contains("> second line"), "sibling line changed: {:?}", out);
+        assert!(
+            out.contains("> second line"),
+            "sibling line changed: {:?}",
+            out
+        );
         // The *first* line's content changed.
-        assert!(out.contains("REPLACED first"), "first line not edited: {:?}", out);
-        assert!(!out.contains("first line"), "original text should be gone: {:?}", out);
+        assert!(
+            out.contains("REPLACED first"),
+            "first line not edited: {:?}",
+            out
+        );
+        assert!(
+            !out.contains("first line"),
+            "original text should be gone: {:?}",
+            out
+        );
     }
 
     /// §8.6 identity: a two-column table (header + 2 body rows) resolves to
@@ -1377,8 +1384,16 @@ mod tests {
         // Everything except the Alice row is preserved.
         assert!(out.contains("| Name | Role |"), "header changed: {:?}", out);
         assert!(out.contains("|---|---|"), "separator changed: {:?}", out);
-        assert!(out.contains("| Bob | Design |"), "sibling row changed: {:?}", out);
-        assert!(out.contains("| Carol | Ops |"), "new row not present: {:?}", out);
+        assert!(
+            out.contains("| Bob | Design |"),
+            "sibling row changed: {:?}",
+            out
+        );
+        assert!(
+            out.contains("| Carol | Ops |"),
+            "new row not present: {:?}",
+            out
+        );
         assert!(!out.contains("Alice"), "old row should be gone: {:?}", out);
     }
 
@@ -1425,8 +1440,20 @@ mod tests {
         e.plain_text = "REPLACED middle".to_string();
         let out = splice(body, &e);
         assert!(out.contains("- item one"), "first item changed: {:?}", out);
-        assert!(out.contains("- item three"), "third item changed: {:?}", out);
-        assert!(out.contains("- REPLACED middle"), "replacement missing: {:?}", out);
-        assert!(!out.contains("item two"), "old text should be gone: {:?}", out);
+        assert!(
+            out.contains("- item three"),
+            "third item changed: {:?}",
+            out
+        );
+        assert!(
+            out.contains("- REPLACED middle"),
+            "replacement missing: {:?}",
+            out
+        );
+        assert!(
+            !out.contains("item two"),
+            "old text should be gone: {:?}",
+            out
+        );
     }
 }
