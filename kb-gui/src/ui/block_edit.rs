@@ -192,9 +192,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
 
         if sub_positions.iter().all(|&p| edits[p].sub_index > 0) {
             // B2 container: per-sub-unit rendering (loose list / quote / table).
-            paint_container(
-                ui, app, &prefix, &md_body, &edits, &sub_positions, editing,
-            );
+            paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
         } else {
             // Root edit (sub_index == 0): heading / paragraph / code / tight list.
             let flat_pos = sub_positions[0];
@@ -868,10 +866,7 @@ mod tests {
     #[test]
     fn paint_pure_loose_list_is_editable() {
         let (mut app, page) = app_page("- item one\n\n- item two\n\n- item three\n");
-        assert!(
-            !app.state().wysiwyg_editing.is_some(),
-            "start in read mode"
-        );
+        assert!(!app.state().wysiwyg_editing.is_some(), "start in read mode");
         egui::__run_test_ui(|ui| {
             ui.vertical(|ui| {
                 paint(ui, &mut app, &page);
@@ -904,10 +899,26 @@ mod tests {
             .as_deref()
             .expect("body")
             .to_string();
-        assert!(new_body.contains("- item one"), "sibling one changed: {}", new_body);
-        assert!(new_body.contains("- item three"), "sibling three changed: {}", new_body);
-        assert!(new_body.contains("- REPLACED middle"), "replacement missing: {}", new_body);
-        assert!(!new_body.contains("item two"), "old text should be gone: {}", new_body);
+        assert!(
+            new_body.contains("- item one"),
+            "sibling one changed: {}",
+            new_body
+        );
+        assert!(
+            new_body.contains("- item three"),
+            "sibling three changed: {}",
+            new_body
+        );
+        assert!(
+            new_body.contains("- REPLACED middle"),
+            "replacement missing: {}",
+            new_body
+        );
+        assert!(
+            !new_body.contains("item two"),
+            "old text should be gone: {}",
+            new_body
+        );
     }
 
     /// B2 commit: a *quote line* edit re-applies the `> ` prefix and splices
@@ -933,9 +944,21 @@ mod tests {
             .as_deref()
             .expect("body")
             .to_string();
-        assert!(new_body.contains("> second"), "sibling changed: {}", new_body);
-        assert!(new_body.contains("> REPLACED first"), "replacement missing: {}", new_body);
-        assert!(!new_body.contains("> first\n"), "old text should be gone: {}", new_body);
+        assert!(
+            new_body.contains("> second"),
+            "sibling changed: {}",
+            new_body
+        );
+        assert!(
+            new_body.contains("> REPLACED first"),
+            "replacement missing: {}",
+            new_body
+        );
+        assert!(
+            !new_body.contains("> first\n"),
+            "old text should be gone: {}",
+            new_body
+        );
     }
 
     /// B2 commit: a *table row* edit splices the row's verbatim source line —
@@ -962,9 +985,25 @@ mod tests {
             .as_deref()
             .expect("body")
             .to_string();
-        assert!(new_body.contains("| Name | Role |"), "header changed: {}", new_body);
-        assert!(new_body.contains("| Bob | Design |"), "sibling row changed: {}", new_body);
-        assert!(new_body.contains("Carol"), "new row not present: {}", new_body);
-        assert!(!new_body.contains("Alice"), "old row should be gone: {}", new_body);
+        assert!(
+            new_body.contains("| Name | Role |"),
+            "header changed: {}",
+            new_body
+        );
+        assert!(
+            new_body.contains("| Bob | Design |"),
+            "sibling row changed: {}",
+            new_body
+        );
+        assert!(
+            new_body.contains("Carol"),
+            "new row not present: {}",
+            new_body
+        );
+        assert!(
+            !new_body.contains("Alice"),
+            "old row should be gone: {}",
+            new_body
+        );
     }
 }
