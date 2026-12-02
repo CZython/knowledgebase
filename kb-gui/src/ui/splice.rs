@@ -45,16 +45,61 @@ pub enum BlockKind {
         bullet_char: char,
         tasks: Vec<Option<char>>,
     },
+    /// B2: a single **loose list item** (a `ListItem` with a paragraph child,
+    /// or a tight item we promote to sub-unit for nested lists).
+    /// The verbatim source prefix (e.g. `"- "`, `"1. "`) is carried on the
+    /// `BlockEdit.source_prefix` field, not on the kind — this keeps
+    /// `serialize_block` parameterized for the (existing) root kinds and
+    /// routes sub-units through `splice`'s `source_prefix`-aware path.
+    ListItem,
+    /// B2: a single **line** inside a `Quote` (a `Paragraph` child).
+    /// Typically one source line; multi-line quote paragraphs become a
+    /// multi-line unit where the field's editor handles newline-as-newline
+    /// the same way Code does.
+    QuoteLine,
+    /// B2: a single **row** in a `Table`. The header row and the body rows
+    /// are indistinguishable at the source level (the differentiator is the
+    /// `|---|` separator line that follows the header, which is its own
+    /// line and thus its own unit too — currently we splice header and body
+    /// rows the same way since the separator line is *between* them in the
+    /// source).
+    TableRow,
 }
 
 /// A single editable block: its kind, its user-visible plain content (markers
 /// already stripped — what the text field shows and commits), and the byte
 /// range of that block in the source `body` that it splices against.
+///
+/// B2 adds three fields:
+/// * `root_idx` — the `doc.blocks` arena index of the *top-level* block this
+///   edit belongs to. `==` the block's own index for a root edit, or the
+///   container's index (the `List` / `Quote` / `Table`) for a sub-unit. The
+///   paint loop groups edits by `root_idx` so each non-splicable container
+///   renders its sub-units interleaved with its siblings in document order.
+/// * `sub_index` — `0` for a root block, `>0` for a sub-unit (a loose list
+///   item, a quote line, a table row). The paint loop uses this to emit a
+///   per-unit click target / `TextEdit` instead of a whole-container one.
+/// * `source_prefix` — for sub-units, the **verbatim** source bytes that
+///   precede the unit's text on every line (bullet marker `"- "`, ordered
+///   prefix `"1. "`, blockquote prefix `"> "`, or the table-cell pipe
+///   `"| "`). On commit, `serialize_sub` re-applies this prefix to every line
+///   of `plain_text`, which is what makes sub-units round-trip the *source
+///   form* of their container line byte-for-byte.
+///   `None` for root blocks (their kind carries the form, e.g. `Heading(1)`
+///   re-serializes with `# `).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEdit {
     pub kind: BlockKind,
     pub plain_text: String,
     pub body_range: Range<usize>,
+    /// Arena index of the top-level block this edit belongs to (its own index
+    /// for a root edit, the container's index for a sub-unit).
+    pub root_idx: usize,
+    /// 0 for a root block, >0 for a sub-unit within a container.
+    pub sub_index: u32,
+    /// Verbatim source prefix of a sub-unit (e.g. `"- "`, `"> "`, `"| "`).
+    /// `None` for root blocks.
+    pub source_prefix: Option<String>,
 }
 
 /// Every splicable **root** block of `doc` that resolves a span in `body`, in
@@ -75,6 +120,9 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     kind: BlockKind::Heading(*level),
                     plain_text: flat_text(inlines),
                     body_range: range,
+                    root_idx: idx,
+                    sub_index: 0,
+                    source_prefix: None,
                 });
             }
             Block::Paragraph { inlines } => {
@@ -85,6 +133,9 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     kind: BlockKind::Paragraph,
                     plain_text: flat_text(inlines),
                     body_range: range,
+                    root_idx: idx,
+                    sub_index: 0,
+                    source_prefix: None,
                 });
             }
             Block::Code { text, lang } => {
@@ -98,29 +149,293 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     },
                     plain_text: text.clone(),
                     body_range: range,
+                    root_idx: idx,
+                    sub_index: 0,
+                    source_prefix: None,
                 });
             }
             // A simple tight list (single-line items, no tasks, no block
             // children, contiguous) is splicable as one multi-line field: the
             // plain text is the item texts joined by `\n` and the span is the
             // contiguous item run (see `tight_list_span`). Complex lists (or
-            // any unresolvable span) render read-only instead.
-            Block::List { .. } => {
+            // any unresolvable span) degrade to per-item `ListItem` sub-units
+            // (B2) so loose / nested items are still editable individually.
+            Block::List { items, .. } => {
                 if let Some(b) = tight_list_span_for(doc, body, idx) {
                     out.push(b);
+                } else {
+                    out.extend(list_subunits(doc, body, idx, lines_of(body), items));
                 }
             }
-            Block::ListItem { .. }
-            | Block::Quote { .. }
-            | Block::Table { .. }
-            | Block::Rule
-            | Block::Html { .. } => {}
+            // B2: a blockquote or table is a container — emit one sub-unit per
+            // line / row so each is individually editable.
+            Block::Quote { children } => {
+                out.extend(quote_subunits(doc, idx, lines_of(body), children))
+            }
+            Block::Table { header, rows, .. } => {
+                out.extend(table_subunits(doc, idx, lines_of(body), header, rows))
+            }
+            Block::ListItem { .. } | Block::Rule | Block::Html { .. } => {}
         }
     }
     out
 }
 
-/// For a top-level `Block::List` at `list_idx` in `doc`, resolve the
+/// B2 sub-units for a *non*-tight `Block::List` at `list_idx`: one `ListItem`
+/// edit per child item (in source order), each carrying the item's own source
+/// prefix (`"- "`, `"1. "`, `"  - "`, …) via `source_prefix` so the splice
+/// round-trips the source line byte-for-byte. A nested tight list under an
+/// item is *not* re-emitted here — `list_subunits` is only called for
+/// top-level lists whose `tight_list_span_for` failed, i.e. it is the
+/// fallback path for loose / nested / mixed lists.
+fn list_subunits(
+    doc: &Doc,
+    _body: &str,
+    list_idx: usize,
+    lines: Vec<(usize, &str)>,
+    items: &[usize],
+) -> Vec<BlockEdit> {
+    let mut out = Vec::new();
+    for (k, &i) in items.iter().enumerate() {
+        let Some(text) = item_text(doc, i) else {
+            continue;
+        };
+        let Some((li, prefix)) = item_line_for(&lines, &text) else {
+            continue;
+        };
+        out.push(BlockEdit {
+            kind: BlockKind::ListItem,
+            plain_text: text,
+            body_range: lines[li].0..end_of(&lines, li),
+            root_idx: list_idx,
+            sub_index: k as u32 + 1,
+            source_prefix: Some(prefix),
+        });
+    }
+    out
+}
+
+/// The plain text of a list item: its direct inlines (tight form) or the
+/// first `Paragraph` child's inlines (loose form). `None` for an item that
+/// carries no text (a pure container holding only nested blocks).
+fn item_text(doc: &Doc, item_idx: usize) -> Option<String> {
+    let Block::ListItem { inlines, children, .. } = doc.blocks.get(item_idx)? else {
+        return None;
+    };
+    if !inlines.is_empty() {
+        return Some(flat_text(inlines));
+    }
+    for &c in children {
+        if let Block::Paragraph { inlines } = &doc.blocks[c] {
+            if !inlines.is_empty() {
+                return Some(flat_text(inlines));
+            }
+        }
+    }
+    None
+}
+
+/// Locate a list item's source line and return `(line_index, source_prefix)`.
+/// The prefix is everything before the (task-marker-stripped) item text on the
+/// line — the bullet/ordered marker plus any indentation, and a surviving task
+/// marker (`[ ] `/`[x] `) — captured verbatim so [`serialize_sub`] re-emits it
+/// on save. Matching mirrors [`Block::Paragraph::range`]: compare the
+/// marker-stripped body via [`super::md::plain_in`] so inline markup (`**`,
+/// backticks, links) on the *source* side lines up with the IR's flattened
+/// text.
+fn item_line_for(
+    lines: &[(usize, &str)],
+    text: &str,
+) -> Option<(usize, String)> {
+    let target = ws_strip(&super::md::plain_in(text));
+    if target.is_empty() {
+        return None;
+    }
+    for (li, (_, line)) in lines.iter().enumerate() {
+        let Some(item_body) = list_item_text_from_line(line) else {
+            continue;
+        };
+        let src = ws_strip(&super::md::plain_in(&item_body));
+        if src != target {
+            continue;
+        }
+        // prefix = the leading bytes of `line` up to the item text start.
+        // `item_body` is the task-stripped remainder, so locate it in `line`
+        // and take everything before it as the verbatim prefix.
+        let prefix = line
+            .find(item_body.as_str())
+            .map(|p| line[..p].to_string())
+            .unwrap_or_else(|| line.to_string());
+        return Some((li, prefix));
+    }
+    None
+}
+
+/// B2: sub-units for a `Block::Quote`: one `QuoteLine` per non-blank quoted
+/// source line (in source order). Each sub-unit's `plain_text` is the line's
+/// content (marker-stripped of inline markup); `source_prefix` is the quote
+/// marker captured verbatim from the source (`> `, `>  `, `>> `, …) so
+/// [`serialize_sub`] re-emits the line byte-for-byte.
+///
+/// The IR does **not** store one `Paragraph` per source line. A multi-line
+/// quote that is a single paragraph (soft-wrapped) is stored as *one*
+/// `Paragraph` whose inlines carry the lines as a sequence of `Text` nodes
+/// separated by `Break` (see the `probe_quote_ir` shape: `Text, Break,
+/// Text`). A hard-break (blank-line) quote is several `Paragraph` children,
+/// each single-line. In both cases the number of `Text` nodes equals the
+/// number of quoted source lines, so we emit one sub-unit per `Text` node,
+/// locating each line independently. A shared `next_line` cursor advances past
+/// already-matched source lines so repeated content (`> a\n> a`) resolves to
+/// distinct lines.
+fn quote_subunits(
+    doc: &Doc,
+    quote_idx: usize,
+    lines: Vec<(usize, &str)>,
+    children: &[usize],
+) -> Vec<BlockEdit> {
+    let mut out = Vec::new();
+    let mut sub = 1u32;
+    let mut next_line = 0usize;
+    for &c in children {
+        let Block::Paragraph { inlines } = &doc.blocks[c] else {
+            // Non-paragraph children (nested list / code) are their own
+            // blocks; if splicable they get their own entries from the parent
+            // loop, and are not quote sub-units here.
+            continue;
+        };
+        let text_nodes: Vec<String> = inlines
+            .iter()
+            .filter_map(|i| match i {
+                crate::ui::md::Inline::Text(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        for text in text_nodes {
+            let target = ws_strip(&super::md::plain_in(&text));
+            if target.is_empty() {
+                continue;
+            }
+            let mut found = None;
+            for (li, (_, line)) in lines.iter().enumerate().skip(next_line) {
+                let t = line.trim_start();
+                let Some(rest) = t.strip_prefix('>').map(|r| r.trim_start()) else {
+                    continue;
+                };
+                let src = ws_strip(&super::md::plain_in(rest));
+                if src == target {
+                    found = Some((li, line));
+                    break;
+                }
+            }
+            let Some((li, line)) = found else {
+                continue;
+            };
+            let rest = {
+                let t = line.trim_start();
+                t.strip_prefix('>').map(|r| r.trim_start()).unwrap_or("")
+            };
+            let prefix = line
+                .find(rest)
+                .map(|p| line[..p].to_string())
+                .unwrap_or_else(|| line.trim_start().to_string());
+            out.push(BlockEdit {
+                kind: BlockKind::QuoteLine,
+                plain_text: target,
+                body_range: lines[li].0..end_of(&lines, li),
+                root_idx: quote_idx,
+                sub_index: sub,
+                source_prefix: Some(prefix),
+            });
+            sub += 1;
+            next_line = li + 1;
+        }
+    }
+    out
+}
+
+/// B2: sub-units for a `Table` at `table_idx`: one `TableRow` edit per row
+/// (header first, then body rows, in source order). Each row's `plain_text`
+/// is the **whole source line verbatim** (pipes included), per the B2
+/// per-row editable decision — the user edits the line and the whole line is
+/// spliced back. `source_prefix` is empty (the line already carries its own
+/// `| … |` form; there is no kind-derived prefix to re-apply). The `|---|`
+/// separator line sits *between* the header and body rows in the source but
+/// is *not* a row at the IR level; it is spliced out and re-emitted verbatim
+/// (it survives because its source bytes are outside the row spans).
+fn table_subunits(
+    _doc: &Doc,
+    table_idx: usize,
+    lines: Vec<(usize, &str)>,
+    header: &[Vec<crate::ui::md::Inline>],
+    rows: &[Vec<Vec<crate::ui::md::Inline>>],
+) -> Vec<BlockEdit> {
+    let mut out = Vec::new();
+    let mut sub = 1u32;
+    // `header` is *a single row* (`Vec<Inline>` per cell, one per column) —
+    // the IR stores it as one row's worth of cells, while `rows` is the list
+    // of body rows. Unify both into one list so the loop below is uniform
+    // (header first, body after).
+    let mut all_rows: Vec<Vec<Vec<crate::ui::md::Inline>>> =
+        Vec::with_capacity(1 + rows.len());
+    if !header.is_empty() {
+        all_rows.push(header.to_vec());
+    }
+    all_rows.extend(rows.iter().cloned());
+    for row in &all_rows {
+        let Some(li) = table_row_line_for(&lines, row) else {
+            sub += 1;
+            continue;
+        };
+        let line_span = lines[li].1;
+        out.push(BlockEdit {
+            kind: BlockKind::TableRow,
+            plain_text: line_span.to_string(),
+            body_range: lines[li].0..end_of(&lines, li),
+            root_idx: table_idx,
+            sub_index: sub,
+            source_prefix: Some(String::new()),
+        });
+        sub += 1;
+    }
+    out
+}
+
+/// Locate a table row's source line given its per-cell flat texts. A source
+/// line that (after trimming) is of the form `| … |` whose cell text (split
+/// on `|`, each cell marker-stripped via [`super::md::plain_in`]) matches the
+/// IR row's cells in order is the match. Returns the line index or `None`.
+fn table_row_line_for(
+    lines: &[(usize, &str)],
+    cells: &[Vec<crate::ui::md::Inline>],
+) -> Option<usize> {
+    let target_cells: Vec<String> = cells
+        .iter()
+        .map(|cells_in_cell| {
+            ws_strip(&super::md::plain_in(&crate::ui::md::flat_text(cells_in_cell)))
+        })
+        .collect();
+    for (li, (_, line)) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !t.starts_with('|') || !t.ends_with('|') || t.len() < 2 {
+            continue;
+        }
+        // Split on the *unescaped* `|` delimiters. Cells are whitespace-padded;
+        // a `|` inside a cell requires escaping which this parser does not
+        // support in tables — so a simple split is correct.
+        let inner = &t[1..t.len() - 1];
+        let mut src_cells = Vec::new();
+        for cell in inner.split('|') {
+            let c = ws_strip(&super::md::plain_in(cell.trim()));
+            src_cells.push(c);
+        }
+        if src_cells == target_cells {
+            return Some(li);
+        }
+    }
+    None
+}
+
+
 /// `(kind, plain_text, range)` needed to splice it back as one splicable
 /// multi-line block — but *only* when it is a **simple tight list**: every
 /// item is a single source line (no block children), the items are a
@@ -227,6 +542,9 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
             },
             plain_text: plain,
             body_range: range,
+            root_idx: list_idx,
+            sub_index: 0,
+            source_prefix: None,
         });
     }
     None
@@ -387,7 +705,38 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
                     .join("\n")
             }
         }
+        // B2 sub-units: every line of `plain_text` is prefixed with the
+        // source's own leading marker captured in `source_prefix` at
+        // resolve time. `serialize_sub` does this — these variants only need
+        // to signal "no kind-specific prefix, apply source_prefix verbatim".
+        BlockKind::ListItem
+        | BlockKind::QuoteLine
+        | BlockKind::TableRow => content.to_string(),
     }
+}
+
+/// B2: rebuild a sub-unit's source span by re-applying `edit.source_prefix`
+/// to every line of `plain_text` (bullet marker `"- "`, ordered prefix
+/// `"1. "`, blockquote `"> "`, table-cell pipe `"| "`). Lines that were
+/// already blank stay blank (matching the List behaviour in
+/// `serialize_block` — empty lines don't become empty bullets).
+pub fn serialize_sub(edit: &BlockEdit, plain_text: &str) -> String {
+    let content = plain_text.trim_end_matches('\n');
+    if content.is_empty() {
+        return String::new();
+    }
+    let prefix = edit.source_prefix.as_deref().unwrap_or("");
+    content
+        .lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.to_string()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Replace `edit.body_range` in `body` with [`serialize_block`] of `edit`.
@@ -406,7 +755,14 @@ pub fn splice(body: &str, edit: &BlockEdit) -> String {
     }
     let span = &body[r.clone()];
     let had_trailing_nl = span.ends_with('\n');
-    let replacement = serialize_block(&edit.kind, &edit.plain_text);
+    let replacement = if edit.sub_index > 0 {
+        // B2 sub-unit: use the verbatim source prefix captured at resolve
+        // time (bullet/ordered/quote/table-cell marker) rather than a
+        // kind-derived one.
+        serialize_sub(edit, &edit.plain_text)
+    } else {
+        serialize_block(&edit.kind, &edit.plain_text)
+    };
     let mut out = String::with_capacity(body.len());
     out.push_str(&body[..r.start]);
     out.push_str(&replacement);
@@ -648,6 +1004,9 @@ mod tests {
             kind: BlockKind::Paragraph,
             plain_text: "world".to_string(),
             body_range: 100..200,
+            root_idx: 0,
+            sub_index: 0,
+            source_prefix: None,
         };
         assert_eq!(splice(body, &edit), body);
     }
@@ -896,5 +1255,178 @@ mod tests {
             // marker-free content — see identity_roundtrip_* above.)
             let _ = re;
         }
+    }
+
+    // ── B2: sub-unit containers (loose lists, quotes, tables) ─────────
+
+    /// `serialize_sub` re-applies a sub-unit's `source_prefix` to every
+    /// non-blank line, leaving blank lines untouched (matching the List
+    /// behaviour of not emitting empty bullets).
+    #[test]
+    fn serialize_sub_prefix_roundtrip() {
+        let edit = BlockEdit {
+            kind: BlockKind::ListItem,
+            plain_text: "hello\nworld".to_string(),
+            body_range: 0..0,
+            root_idx: 0,
+            sub_index: 1,
+            source_prefix: Some("- ".to_string()),
+        };
+        assert_eq!(serialize_sub(&edit, "hello\nworld"), "- hello\n- world");
+
+        let edit_blank = BlockEdit {
+            kind: BlockKind::ListItem,
+            plain_text: "hello".to_string(),
+            body_range: 0..0,
+            root_idx: 0,
+            sub_index: 1,
+            source_prefix: Some("- ".to_string()),
+        };
+        assert_eq!(serialize_sub(&edit_blank, ""), "");
+
+        // Quote prefix — no space needed after `>`.
+        let qedit = BlockEdit {
+            kind: BlockKind::QuoteLine,
+            plain_text: "quoted".to_string(),
+            body_range: 0..0,
+            root_idx: 0,
+            sub_index: 1,
+            source_prefix: Some(">".to_string()),
+        };
+        assert_eq!(serialize_sub(&qedit, "quoted"), ">quoted");
+    }
+
+    /// §8.6 identity round-trip: a quote (two `Paragraph` children) resolves
+    /// to two `QuoteLine` sub-units; splicing each back with its own content
+    /// reproduces the body byte-for-byte.
+    #[test]
+    fn identity_roundtrip_quote_subunits() {
+        let body = "> first line\n> second line\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        assert_eq!(
+            edits.len(),
+            2,
+            "expected two QuoteLine sub-units; got {:?}",
+            edits
+        );
+        for e in &edits {
+            assert_eq!(e.kind, BlockKind::QuoteLine);
+            assert!(e.sub_index > 0, "sub_index must be > 0 for sub-units");
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
+        }
+    }
+
+    /// §8.6 span isolation: editing a quote sub-unit changes only that line's
+    /// content; the sibling line is byte-identical.
+    #[test]
+    fn quote_subunit_edit_is_isolated() {
+        let body = "> first line\n> second line\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        // Edit the *first* sub-unit (line 0).
+        let edit0 = edits
+            .iter()
+            .find(|e| e.sub_index == 1)
+            .expect("sub-unit 1");
+        let mut e = edit0.clone();
+        e.plain_text = "REPLACED first".to_string();
+        let out = splice(body, &e);
+        // The *second* line must be byte-identical to the source.
+        assert!(out.contains("> second line"), "sibling line changed: {:?}", out);
+        // The *first* line's content changed.
+        assert!(out.contains("REPLACED first"), "first line not edited: {:?}", out);
+        assert!(!out.contains("first line"), "original text should be gone: {:?}", out);
+    }
+
+    /// §8.6 identity: a two-column table (header + 2 body rows) resolves to
+    /// three `TableRow` sub-units; each splices back byte-for-byte.
+    #[test]
+    fn identity_roundtrip_table_subunits() {
+        let body = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        assert_eq!(
+            edits.len(),
+            3,
+            "expected 3 TableRow sub-units (header + 2 body); got {:?}",
+            edits
+        );
+        for e in &edits {
+            assert_eq!(e.kind, BlockKind::TableRow);
+            assert!(e.sub_index > 0);
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
+        }
+    }
+
+    /// §8.6 span isolation: editing *one* table row leaves the header, the
+    /// separator line, and every other row byte-identical.
+    #[test]
+    fn table_row_edit_is_isolated() {
+        let body = "| Name | Role |\n|---|---|\n| Alice | Eng |\n| Bob | Design |\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        // The body row containing "Alice" is the 3rd unit (index 2).
+        let edit_alice = edits
+            .iter()
+            .find(|e| e.plain_text.contains("Alice"))
+            .expect("a row with Alice");
+        let mut e = edit_alice.clone();
+        e.plain_text = "| Carol | Ops |".to_string();
+        let out = splice(body, &e);
+        // Everything except the Alice row is preserved.
+        assert!(out.contains("| Name | Role |"), "header changed: {:?}", out);
+        assert!(out.contains("|---|---|"), "separator changed: {:?}", out);
+        assert!(out.contains("| Bob | Design |"), "sibling row changed: {:?}", out);
+        assert!(out.contains("| Carol | Ops |"), "new row not present: {:?}", out);
+        assert!(!out.contains("Alice"), "old row should be gone: {:?}", out);
+    }
+
+    /// A *loose* list (`- one\n\n- two`) is no longer read-only under B2 —
+    /// each item resolves as its own `ListItem` sub-unit, editable in place.
+    #[test]
+    fn loose_list_items_are_editable() {
+        let body = "- item one\n\n- item two\n\n- item three\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let items: Vec<_> = edits
+            .iter()
+            .filter(|e| matches!(e.kind, BlockKind::ListItem))
+            .collect();
+        assert_eq!(
+            items.len(),
+            3,
+            "expected 3 ListItem sub-units for 3 loose items; got {:?}",
+            edits
+        );
+        for e in &items {
+            assert!(e.sub_index > 0, "sub_index must be > 0");
+            assert!(
+                e.source_prefix.as_deref() == Some("- "),
+                "source_prefix should be the bullet marker; got {:?}",
+                e.source_prefix
+            );
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
+        }
+    }
+
+    /// §8.6 span isolation: editing the *middle* item of a 3-item loose list
+    /// changes only that item's text; the other two items are byte-identical.
+    #[test]
+    fn loose_list_item_edit_is_isolated() {
+        let body = "- item one\n\n- item two\n\n- item three\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let mid = edits
+            .iter()
+            .find(|e| e.plain_text == "item two")
+            .expect("the middle item");
+        let mut e = mid.clone();
+        e.plain_text = "REPLACED middle".to_string();
+        let out = splice(body, &e);
+        assert!(out.contains("- item one"), "first item changed: {:?}", out);
+        assert!(out.contains("- item three"), "third item changed: {:?}", out);
+        assert!(out.contains("- REPLACED middle"), "replacement missing: {:?}", out);
+        assert!(!out.contains("item two"), "old text should be gone: {:?}", out);
     }
 }
