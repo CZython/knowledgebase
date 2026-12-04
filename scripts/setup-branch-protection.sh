@@ -5,8 +5,12 @@
 # One-shot, idempotent: enforce the two-branch policy on CZython/knowledgebase.
 #   dev  — PR merges need: CI checks green + a CLEAN REBASE (no human review)
 #            The rebase gate is the `rebase-check` job in
-#            .github/workflows/auto-merge-dev.yml, which is REQUIRED on dev.
-#            A dirty/conflicting rebase therefore blocks the PR for everyone.
+#            .github/workflows/ci.yml, which is REQUIRED on dev.
+#            Moving the gate into ci.yml (which re-fires on every PR push and
+#            every push to dev) means a runner `startup_failure` on it no longer
+#            hard-blocks the PR without self-service recovery — the next push
+#            to head or the next commit that lands on dev re-runs the gate.
+#            A dirty/conflicting rebase still blocks the PR for everyone.
 #   main — PR merges need: CI green + code-owner sign-off (@CZython)
 #
 # Order matters and is chosen so the rules never block their own setup:
@@ -81,15 +85,27 @@ else
     exit 1
 fi
 
-# 1c. auto-merge-dev.yml — the `rebase-check` job is a REQUIRED check on dev,
-# so the workflow that produces it must exist (on dev) for the gate to work.
+# 1c. ci.yml — the `rebase-check` job is a REQUIRED check on dev, so the
+# workflow that *produces* it must exist (on dev) for the gate to work.
+# (RELOCATED: it used to live in auto-merge-dev.yml; it now lives in ci.yml
+# so that it re-fires on every PR push / push to dev — self-healing a
+# runner `startup_failure` without a manual dispatch/rerun.)
+if grep -qE '^  rebase-check:' "$ci_file"; then
+    echo "ci.yml defines rebase-check — OK"
+else
+    echo "error: $ci_file must define a `rebase-check` job (it is required on dev)." >&2
+    exit 1
+fi
+
+# 1d. auto-merge-dev.yml — now the *executor* (the `merge` job) that performs
+# the rebase-merge once the four required ci.yml contexts are green.
 am_file=".github/workflows/auto-merge-dev.yml"
 if [[ -f "$am_file" ]]; then
-    grep -q '^  rebase-check:' "$am_file" \
-      && echo "auto-merge-dev.yml defines rebase-check — OK" \
-      || { echo "error: $am_file must define a `rebase-check` job (it is required on dev)." >&2; exit 1; }
+    grep -q '^  merge:' "$am_file" \
+      && echo "auto-merge-dev.yml defines the merge executor — OK" \
+      || { echo "error: $am_file must define a `merge` job (the auto-merge executor)." >&2; exit 1; }
 else
-    echo "error: $am_file missing — the `rebase-check` required check has no producer." >&2
+    echo "error: $am_file missing — the auto-merge executor has no producer." >&2
     exit 1
 fi
 
@@ -163,7 +179,9 @@ fi
 
 # ---------- 5. branch protection: dev ----------
 #  - required review:  none (CI is the quality gate for dev)
-#  - required checks: same two CI jobs (strict: false — dev is fast-moving)
+#  - required checks: the 3 CI jobs + rebase-check (strict: false — dev is fast-moving)
+#    (rebase-check now lives in ci.yml, which re-fires on every PR push /
+#     push to dev — self-heals a runner `startup_failure` automatically)
 #  - admins are bound too
 dev_rule='
 {
@@ -203,11 +221,11 @@ echo "          (a) all 3 CI jobs green: build-and-test, linux-musl, verus-verif
 echo "          (b) 1 approving review from a code owner ($CODEOWNER)"
 echo "          –  force-push / deletes: disallowed, admins bound"
 echo
-echo "  dev   –  required before merge:"
+echo "  dev   –  required before merge (all four produced by ci.yml, which re-fires on every PR push / push to dev):"
 echo "          (a) all 3 CI jobs green: build-and-test, linux-musl, verus-verify"
-echo "          (b) rebase-check green (a CLEAN rebase) — auto-merge-dev.yml"
+echo "          (b) rebase-check green (a CLEAN rebase) — defined in .github/workflows/ci.yml"
 echo "          –  no human review, no code-owner requirement"
-echo "          –  auto-merges by REBASE once all the above pass"
+echo "          –  auto-merges by REBASE once all the above pass (executor in .github/workflows/auto-merge-dev.yml)"
 echo
 echo "  CI trigger – .github/workflows/ci.yml runs on push [ main, dev ] + PR"
 echo "  CODEOWNERS – ** @CZython  (root pattern covers the whole tree)"
