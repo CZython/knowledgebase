@@ -1,26 +1,33 @@
 # ---------------------------------------------------------------------------
 # auto-merge (dev)
 #
-# A PR targeting `dev` is rebase-merged automatically once:
-#   1. every required CI job is green   (build-and-test, linux-musl, verus-verify), AND
-#   2. the rebase itself is clean       (GitHub reports the PR rebaseable & not dirty).
+# A PR targeting `dev` is rebase-merged automatically once every required
+# context on the head is green:
+#     build-and-test, linux-musl, verus-verify   (ci.yml jobs)
+#     rebase-check                                (ci.yml job — clean rebase)
 #
-# If the rebase would fail (merge conflict / dirty head), the `rebase-check`
-# job reports RED. `rebase-check` is a *required* status check on `dev`
-# (see scripts/setup-branch-protection.sh), so the PR is blocked for everyone
-# — admin included — until the conflict is fixed and a green re-evaluation
-# lands. An auto-merge failure that is NOT a conflict still shows as a red
-# `merge` check for visibility, but only a blocked rebase is a hard block.
+# The GATE (the *required* status check `rebase-check`) now lives in ci.yml,
+# not here. WHY it moved: this workflow fires on `pull_request_target`, and a
+# runner `startup_failure` on it left the required context with no verdict →
+# the PR hard-blocked with no self-service recovery (this PAT lacks
+# `actions:write`, so dispatch / rerun are out). ci.yml re-fires on every
+# PR push/synchronize AND on every push to `dev`, so the gate self-heals.
 #
-# Why two jobs? GitHub refuses to merge while a REQUIRED check is still
-# "in progress". If the job that performs the merge were itself required, it
-# could never merge (its own status is still running at merge time). So:
-#   - rebase-check : verdict only; finishes BEFORE the merge → safe to require
-#   - merge        : performs the rebase-merge
+# What remains here is the EXECUTOR only: a non-required `merge` job that
+# waits for the four required contexts to go green on the head, then performs
+# the rebase-merge and deletes the head branch. Because `merge` is NOT a
+# required context, a red/startup-failed `merge` job never hard-blocks the PR
+# for branch protection — the four required (ci.yml) contexts stay green, so
+# the PR can still be merged manually. This is the self-service recovery we
+# wanted:
+#     * required context startup-fails  → push again / next commit to dev
+#                                          → ci.yml re-fires the gate
+#     * merge job (not required) fails  → required contexts still green
+#                                          → click "Merge" manually
 #
 # Runs on `pull_request_target` (workflow file is read from the base branch,
 # so untrusted PR head code never executes here) with only the default
-# runner token (checks: read, pull-requests: write).
+# runner token (checks: read, pull-requests: write, contents: write).
 #
 # Bootstrap: this workflow must already exist on `dev` to auto-merge a PR —
 # the first PR that adds it is merged manually like any other.
@@ -44,15 +51,19 @@ permissions:
   contents: write
 
 env:
-  # CI jobs that must be green before the rebase-merge is allowed.
-  REQUIRED_CI_JOBS: '["build-and-test", "linux-musl", "verus-verify"]'
+  # Every context that MUST be green on the head before the rebase-merge is
+  # allowed. These match the `dev` required-status check contexts verbatim
+  # (see scripts/setup-branch-protection.sh) — the three ci.yml jobs plus the
+  # (now ci.yml) rebase-check gate.
+  REQUIRED_CONTEXTS: '["build-and-test", "linux-musl", "verus-verify", "rebase-check"]'
 
 jobs:
-  rebase-check:
+  merge:
+    if: github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      - name: Wait for CI green + clean rebase
+      - name: Wait for all 4 required contexts green, then rebase-merge
         env:
           REPO: ${{ github.repository }}
           TOKEN: ${{ github.token }}
@@ -62,66 +73,43 @@ jobs:
           [[ -n "$PR_NUM" ]] || { echo "::error::no PR number to evaluate"; exit 1; }
           API="https://api.github.com/repos/$REPO"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          required=3
+          required=4
 
-          deadline=$(( $(date +%s) + 45 * 60 ))
+          pr=$(curl -fsS "${auth[@]}" "$API/pulls/$PR_NUM")
+          merged=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["merged"])')
+          if [[ "$merged" == "True" ]]; then
+            echo "PR #$PR_NUM already merged — nothing to do."
+            exit 0
+          fi
+          state=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+          if [[ "$state" != "open" ]]; then
+            echo "::error::PR #$PR_NUM is $state — not auto-merging."
+            exit 1
+          fi
+          head_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["sha"])')
+
+          deadline=$(( $(date +%s) + 55 * 60 ))
           while :; do
             if (( $(date +%s) > deadline )); then
-              echo "::error::45 min elapsed without a verdict on PR #$PR_NUM."
-              exit 1
-            fi
-
-            pr=$(curl -fsS "${auth[@]}" "$API/pulls/$PR_NUM")
-            merged=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["merged"])')
-            if [[ "$merged" == "True" ]]; then
-              echo "PR #$PR_NUM already merged — passing."
+              echo "::error::55 min elapsed before all $required required contexts went green on PR #$PR_NUM."
+              echo "::error::(This `merge` job is NOT a required context, so the PR is not hard-blocked — all four required ci.yml contexts can still be used to merge manually once they land.)"
               exit 0
             fi
 
-            state=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
-            if [[ "$state" != "open" ]]; then
-              echo "::error::PR #$PR_NUM is $state — not auto-merging."
-              exit 1
-            fi
-
-            rebaseable=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["rebaseable"])')
-            mstate=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["mergeable_state"])')
-            if [[ "$rebaseable" != "True" || "$mstate" == "dirty" ]]; then
-              echo "::error::rebase is not clean (rebaseable=$rebaseable mergeable_state=$mstate). PR is blocked until the head is updated and the conflict is resolved."
-              exit 1
-            fi
-
-            head_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["sha"])')
-            read -r known ok bad <<<"$(REQUIRED_CI_JOBS="$REQUIRED_CI_JOBS" curl -fsS "${auth[@]}" "$API/commits/$head_sha/check-runs" | REQUIRED_CI_JOBS="$REQUIRED_CI_JOBS" python3 -c 'import json,os,sys; req=set(json.loads(os.environ["REQUIRED_CI_JOBS"])); runs=[r for r in json.load(sys.stdin)["check_runs"] if r["name"] in req]; ok=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] in ("success","skipped","neutral")); bad=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] not in ("success","skipped","neutral")); print(len(runs), ok, bad)')"
+            read -r known ok bad <<<"$(REQUIRED_CONTEXTS="$REQUIRED_CONTEXTS" curl -fsS "${auth[@]}" "$API/commits/$head_sha/check-runs" | REQUIRED_CONTEXTS="$REQUIRED_CONTEXTS" python3 -c 'import json,os,sys; req=set(json.loads(os.environ["REQUIRED_CONTEXTS"])); runs=[r for r in json.load(sys.stdin)["check_runs"] if r["name"] in req]; ok=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] in ("success","skipped","neutral")); bad=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] not in ("success","skipped","neutral")); print(len(runs), ok, bad)')"
 
             if (( bad > 0 )); then
-              echo "::error::$bad of $required required CI job(s) failed on this head — PR blocked."
+              echo "::error::$bad of $required required context(s) are red on this head — not auto-merging (the PR stays open and can be re-evaluated on the next push)."
               exit 1
             fi
             if (( known >= required && known == ok )); then
-              echo "CI green ($ok/$required) and rebase clean — rebase-check passes."
-              exit 0
+              echo "all $required required context(s) green — proceeding to rebase-merge."
+              break
             fi
 
-            echo "$known/$required required CI jobs completed (ok=$ok bad=$bad mergeable_state=$mstate) — sleeping 30s"
+            echo "$known/$required required context(s) completed (ok=$ok bad=$bad) — sleeping 30s"
             sleep 30
           done
-
-  merge:
-    needs: [ rebase-check ]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Rebase-merge the PR
-        env:
-          REPO: ${{ github.repository }}
-          TOKEN: ${{ github.token }}
-          PR_NUM: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          [[ -n "$PR_NUM" ]] || { echo "::error::no PR number to merge"; exit 1; }
-          API="https://api.github.com/repos/$REPO"
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
 
           code=$(curl -sS -o /tmp/merge_out.json -w '%{http_code}' "${auth[@]}" \
             -X PUT -H "Content-Type: application/json" \
