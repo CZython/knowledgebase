@@ -392,6 +392,31 @@ fn click_at(events: &mut Vec<egui::Event>, pos: egui::Pos2) {
     });
 }
 
+fn double_click_at(events: &mut Vec<egui::Event>, pos: egui::Pos2) {
+    let m = egui::Modifiers {
+        alt: false,
+        ctrl: false,
+        shift: false,
+        mac_cmd: false,
+        command: false,
+    };
+    events.push(egui::Event::PointerMoved(pos));
+    for _ in 0..2 {
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        });
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        });
+    }
+}
+
 // (Removed: `n.value()` is called directly in the search predicates,
 // returning `Option<&str>` per accesskit 0.25.2 `string_property_methods`
 // macro — see `accesskit-0.25.2/src/lib.rs:1447-1452`.)
@@ -492,13 +517,15 @@ fn interaction_latency() {
         .bounds()
         .expect("heading label has no bounds — cannot click");
     let click_pos = rect_centre(&heading_bounds);
-    eprintln!("[latency] clicking heading at {click_pos:?}");
+    eprintln!("[latency] double-clicking heading at {click_pos:?}");
     {
         let mut evs = Vec::new();
-        click_at(&mut evs, click_pos);
-        let t0 = c.apply_events_with_settle(evs).expect("click heading");
+        double_click_at(&mut evs, click_pos);
+        let t0 = c
+            .apply_events_with_settle(evs)
+            .expect("double-click heading");
         eprintln!(
-            "[latency] heading click RTT = {:?} (not counted, warm-up)",
+            "[latency] heading double-click RTT = {:?} (not counted, warm-up)",
             t0.elapsed()
         );
     }

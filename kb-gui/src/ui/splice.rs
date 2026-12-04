@@ -46,11 +46,10 @@ pub enum BlockKind {
         tasks: Vec<Option<char>>,
     },
     /// B2: a single **loose list item** (a `ListItem` with a paragraph child,
-    /// or a tight item we promote to sub-unit for nested lists).
-    /// The verbatim source prefix (e.g. `"- "`, `"1. "`) is carried on the
-    /// `BlockEdit.source_prefix` field, not on the kind — this keeps
-    /// `serialize_block` parameterized for the (existing) root kinds and
-    /// routes sub-units through `splice`'s `source_prefix`-aware path.
+    /// or a tight item we promote to sub-unit for nested lists). C1: the
+    /// editor shows/saves the item's **verbatim source line** (bullet + task
+    /// box + content) — carried in `BlockEdit.plain_text` and spliced back
+    /// identity by `splice`/`serialize_sub` (no marker re-application).
     ListItem,
     /// B2: a single **line** inside a `Quote` (a `Paragraph` child).
     /// Typically one source line; multi-line quote paragraphs become a
@@ -70,7 +69,7 @@ pub enum BlockKind {
 /// already stripped — what the text field shows and commits), and the byte
 /// range of that block in the source `body` that it splices against.
 ///
-/// B2 adds three fields:
+/// B2 / C1 add container-editing fields:
 /// * `root_idx` — the `doc.blocks` arena index of the *top-level* block this
 ///   edit belongs to. `==` the block's own index for a root edit, or the
 ///   container's index (the `List` / `Quote` / `Table`) for a sub-unit. The
@@ -79,14 +78,12 @@ pub enum BlockKind {
 /// * `sub_index` — `0` for a root block, `>0` for a sub-unit (a loose list
 ///   item, a quote line, a table row). The paint loop uses this to emit a
 ///   per-unit click target / `TextEdit` instead of a whole-container one.
-/// * `source_prefix` — for sub-units, the **verbatim** source bytes that
-///   precede the unit's text on every line (bullet marker `"- "`, ordered
-///   prefix `"1. "`, blockquote prefix `"> "`, or the table-cell pipe
-///   `"| "`). On commit, `serialize_sub` re-applies this prefix to every line
-///   of `plain_text`, which is what makes sub-units round-trip the *source
-///   form* of their container line byte-for-byte.
-///   `None` for root blocks (their kind carries the form, e.g. `Heading(1)`
-///   re-serializes with `# `).
+/// * `plain_text` — C1: for **sub-units** (any `sub_index > 0`) this is the
+///   **verbatim source line** (marker + inline markup + content) — the raw
+///   bytes the user edits; `splice` + `serialize_sub` write it back identity,
+///   so sub-units round-trip byte-for-byte with no prefix tracking. For root
+///   blocks (`sub_index == 0`) it stays plain content (markers already
+///   stripped) — the kind carries the form on serialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEdit {
     pub kind: BlockKind,
@@ -97,9 +94,6 @@ pub struct BlockEdit {
     pub root_idx: usize,
     /// 0 for a root block, >0 for a sub-unit within a container.
     pub sub_index: u32,
-    /// Verbatim source prefix of a sub-unit (e.g. `"- "`, `"> "`, `"| "`).
-    /// `None` for root blocks.
-    pub source_prefix: Option<String>,
 }
 
 /// Every splicable **root** block of `doc` that resolves a span in `body`, in
@@ -122,7 +116,6 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     body_range: range,
                     root_idx: idx,
                     sub_index: 0,
-                    source_prefix: None,
                 });
             }
             Block::Paragraph { inlines } => {
@@ -135,7 +128,6 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     body_range: range,
                     root_idx: idx,
                     sub_index: 0,
-                    source_prefix: None,
                 });
             }
             Block::Code { text, lang } => {
@@ -151,7 +143,6 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     body_range: range,
                     root_idx: idx,
                     sub_index: 0,
-                    source_prefix: None,
                 });
             }
             // A simple tight list (single-line items, no tasks, no block
@@ -182,12 +173,13 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
 }
 
 /// B2 sub-units for a *non*-tight `Block::List` at `list_idx`: one `ListItem`
-/// edit per child item (in source order), each carrying the item's own source
-/// prefix (`"- "`, `"1. "`, `"  - "`, …) via `source_prefix` so the splice
-/// round-trips the source line byte-for-byte. A nested tight list under an
-/// item is *not* re-emitted here — `list_subunits` is only called for
-/// top-level lists whose `tight_list_span_for` failed, i.e. it is the
-/// fallback path for loose / nested / mixed lists.
+/// edit per child item (in source order). C1 stores the item's **verbatim
+/// source line** (bullet/task box + content) in `plain_text`; `splice`/
+/// `serialize_sub` emit it identity, so the round-trip is byte-for-byte. A
+/// nested tight list under an item is *not* re-emitted here —
+/// `list_subunits` is only called for top-level lists whose
+/// `tight_list_span_for` failed, i.e. it is the fallback path for loose /
+/// nested / mixed lists.
 fn list_subunits(
     doc: &Doc,
     _body: &str,
@@ -200,16 +192,19 @@ fn list_subunits(
         let Some(text) = item_text(doc, i) else {
             continue;
         };
-        let Some((li, prefix)) = item_line_for(&lines, &text) else {
+        // C1: store the *verbatim* source line (bullet / task box / content)
+        // in `plain_text`. `splice` + `serialize_sub` emit it identity, so the
+        // editor both shows and saves the raw line. Only the line index is
+        // returned from `item_line_for` (the prefix travels with the line).
+        let Some(li) = item_line_for(&lines, &text) else {
             continue;
         };
         out.push(BlockEdit {
             kind: BlockKind::ListItem,
-            plain_text: text,
+            plain_text: lines[li].1.to_string(),
             body_range: lines[li].0..end_of(&lines, li),
             root_idx: list_idx,
             sub_index: k as u32 + 1,
-            source_prefix: Some(prefix),
         });
     }
     out
@@ -238,15 +233,14 @@ fn item_text(doc: &Doc, item_idx: usize) -> Option<String> {
     None
 }
 
-/// Locate a list item's source line and return `(line_index, source_prefix)`.
-/// The prefix is everything before the (task-marker-stripped) item text on the
-/// line — the bullet/ordered marker plus any indentation, and a surviving task
-/// marker (`[ ] `/`[x] `) — captured verbatim so [`serialize_sub`] re-emits it
-/// on save. Matching mirrors [`Block::Paragraph::range`]: compare the
-/// marker-stripped body via [`super::md::plain_in`] so inline markup (`**`,
-/// backticks, links) on the *source* side lines up with the IR's flattened
-/// text.
-fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<(usize, String)> {
+/// Locate a list item's source line by line index. The item text (already
+/// the marker-stripped content from `item_text`) is compared against the
+/// source line's task-stripped body via [`super::md::plain_in`] +
+/// `ws_strip` so inline markup (`**`, backticks, links) on the *source* side
+/// lines up with the IR's flattened text. C1 stores the whole verbatim line,
+/// so only the line index is returned (the previous `source_prefix` binding
+/// is no longer needed — the line's marker travels with it).
+fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<usize> {
     let target = ws_strip(&super::md::plain_in(text));
     if target.is_empty() {
         return None;
@@ -259,23 +253,16 @@ fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<(usize, String)>
         if src != target {
             continue;
         }
-        // prefix = the leading bytes of `line` up to the item text start.
-        // `item_body` is the task-stripped remainder, so locate it in `line`
-        // and take everything before it as the verbatim prefix.
-        let prefix = line
-            .find(item_body.as_str())
-            .map(|p| line[..p].to_string())
-            .unwrap_or_else(|| line.to_string());
-        return Some((li, prefix));
+        return Some(li);
     }
     None
 }
 
 /// B2: sub-units for a `Block::Quote`: one `QuoteLine` per non-blank quoted
-/// source line (in source order). Each sub-unit's `plain_text` is the line's
-/// content (marker-stripped of inline markup); `source_prefix` is the quote
-/// marker captured verbatim from the source (`> `, `>  `, `>> `, …) so
-/// [`serialize_sub`] re-emits the line byte-for-byte.
+/// source line (in source order). C1: each sub-unit's `plain_text` is the
+/// **verbatim source line** (the `>` marker plus the inline markup the user
+/// edits) captured from the source (`> `, `>  `, `>> `, …); `splice`/
+/// [`serialize_sub`] emit it identity, so the round-trip is byte-for-byte.
 ///
 /// The IR does **not** store one `Paragraph` per source line. A multi-line
 /// quote that is a single paragraph (soft-wrapped) is stored as *one*
@@ -330,21 +317,15 @@ fn quote_subunits(
             let Some((li, line)) = found else {
                 continue;
             };
-            let rest = {
-                let t = line.trim_start();
-                t.strip_prefix('>').map(|r| r.trim_start()).unwrap_or("")
-            };
-            let prefix = line
-                .find(rest)
-                .map(|p| line[..p].to_string())
-                .unwrap_or_else(|| line.trim_start().to_string());
+            // C1: `plain_text` is the **verbatim source line** (the `>` marker
+            // plus the inline markup the user edits) so the single-line editor
+            // shows the raw line and `splice` writes it back byte-for-byte.
             out.push(BlockEdit {
                 kind: BlockKind::QuoteLine,
-                plain_text: target,
+                plain_text: line.to_string(),
                 body_range: lines[li].0..end_of(&lines, li),
                 root_idx: quote_idx,
                 sub_index: sub,
-                source_prefix: Some(prefix),
             });
             sub += 1;
             next_line = li + 1;
@@ -392,7 +373,6 @@ fn table_subunits(
             body_range: lines[li].0..end_of(&lines, li),
             root_idx: table_idx,
             sub_index: sub,
-            source_prefix: Some(String::new()),
         });
         sub += 1;
     }
@@ -544,7 +524,6 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
             body_range: range,
             root_idx: list_idx,
             sub_index: 0,
-            source_prefix: None,
         });
     }
     None
@@ -705,36 +684,27 @@ pub fn serialize_block(kind: &BlockKind, plain_text: &str) -> String {
                     .join("\n")
             }
         }
-        // B2 sub-units: every line of `plain_text` is prefixed with the
-        // source's own leading marker captured in `source_prefix` at
-        // resolve time. `serialize_sub` does this — these variants only need
-        // to signal "no kind-specific prefix, apply source_prefix verbatim".
+        // Sub-unit kinds (reached only via `serialize_sub`, whose `plain_text`
+        // is already the verbatim source line under C1) emit content as-is:
+        // there is no kind-derived marker to prepend.
         BlockKind::ListItem | BlockKind::QuoteLine | BlockKind::TableRow => content.to_string(),
     }
 }
 
-/// B2: rebuild a sub-unit's source span by re-applying `edit.source_prefix`
-/// to every line of `plain_text` (bullet marker `"- "`, ordered prefix
-/// `"1. "`, blockquote `"> "`, table-cell pipe `"| "`). Lines that were
-/// already blank stay blank (matching the List behaviour in
-/// `serialize_block` — empty lines don't become empty bullets).
-pub fn serialize_sub(edit: &BlockEdit, plain_text: &str) -> String {
-    let content = plain_text.trim_end_matches('\n');
-    if content.is_empty() {
-        return String::new();
-    }
-    let prefix = edit.source_prefix.as_deref().unwrap_or("");
-    content
-        .lines()
-        .map(|l| {
-            if l.trim().is_empty() {
-                l.to_string()
-            } else {
-                format!("{prefix}{l}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// C1: a sub-unit's editor shows the **verbatim source line** (markers and
+/// inline markup included) and saves it back as-is, so serialization is the
+/// identity — the edited raw line *is* the source bytes. `plain_text` already
+/// carries the full source line (set by the `*_subunits` resolvers), and the
+/// single-line editor replaces it wholesale; there is no marker to re-apply.
+/// Kept as a function (rather than inlining `plain_text`) so `splice`'s
+/// sub-unit branch stays uniform with the root-block branch.
+///
+/// The trailing-line semantics match the old prefix re-application: a single
+/// line is used verbatim; a multi-line `plain_text` (defensive — sub-units are
+/// single-line by construction) is trimmed of a trailing newline, mirroring
+/// `serialize_block`.
+pub fn serialize_sub(_edit: &BlockEdit, plain_text: &str) -> String {
+    plain_text.trim_end_matches('\n').to_string()
 }
 
 /// Replace `edit.body_range` in `body` with [`serialize_block`] of `edit`.
@@ -1004,7 +974,6 @@ mod tests {
             body_range: 100..200,
             root_idx: 0,
             sub_index: 0,
-            source_prefix: None,
         };
         assert_eq!(splice(body, &edit), body);
     }
@@ -1257,41 +1226,51 @@ mod tests {
 
     // ── B2: sub-unit containers (loose lists, quotes, tables) ─────────
 
-    /// `serialize_sub` re-applies a sub-unit's `source_prefix` to every
-    /// non-blank line, leaving blank lines untouched (matching the List
-    /// behaviour of not emitting empty bullets).
+    /// C1: `serialize_sub` is the identity — the sub-unit's editor shows the
+    /// **verbatim source line** (bullet/quote prefix + content) and saves it
+    /// back as-is, so there is no marker re-application. Only a trailing
+    /// newline is trimmed (defensive; sub-units are single-line).
     #[test]
-    fn serialize_sub_prefix_roundtrip() {
+    fn serialize_sub_identity() {
         let edit = BlockEdit {
             kind: BlockKind::ListItem,
-            plain_text: "hello\nworld".to_string(),
+            plain_text: "- hello\n- world".to_string(),
             body_range: 0..0,
             root_idx: 0,
             sub_index: 1,
-            source_prefix: Some("- ".to_string()),
         };
-        assert_eq!(serialize_sub(&edit, "hello\nworld"), "- hello\n- world");
+        // The verbatim line is preserved as-is; the marker travels with it.
+        assert_eq!(serialize_sub(&edit, "- hello\n- world"), "- hello\n- world");
 
         let edit_blank = BlockEdit {
             kind: BlockKind::ListItem,
-            plain_text: "hello".to_string(),
+            plain_text: "".to_string(),
             body_range: 0..0,
             root_idx: 0,
             sub_index: 1,
-            source_prefix: Some("- ".to_string()),
         };
         assert_eq!(serialize_sub(&edit_blank, ""), "");
 
-        // Quote prefix — no space needed after `>`.
+        // Quote line — the `>` marker sits in the verbatim line verbatim.
         let qedit = BlockEdit {
             kind: BlockKind::QuoteLine,
-            plain_text: "quoted".to_string(),
+            plain_text: "> quoted".to_string(),
             body_range: 0..0,
             root_idx: 0,
             sub_index: 1,
-            source_prefix: Some(">".to_string()),
         };
-        assert_eq!(serialize_sub(&qedit, "quoted"), ">quoted");
+        assert_eq!(serialize_sub(&qedit, "> quoted"), "> quoted");
+
+        // Trailing newline (defensive path — a sub-unit carrying a stray \n)
+        // is trimmed on save but body content is otherwise untouched.
+        let trail = BlockEdit {
+            kind: BlockKind::QuoteLine,
+            plain_text: "> quoted\n".to_string(),
+            body_range: 0..0,
+            root_idx: 0,
+            sub_index: 1,
+        };
+        assert_eq!(serialize_sub(&trail, "> quoted\n"), "> quoted");
     }
 
     /// §8.6 identity round-trip: a quote (two `Paragraph` children) resolves
@@ -1325,7 +1304,9 @@ mod tests {
         // Edit the *first* sub-unit (line 0).
         let edit0 = edits.iter().find(|e| e.sub_index == 1).expect("sub-unit 1");
         let mut e = edit0.clone();
-        e.plain_text = "REPLACED first".to_string();
+        // C1: the editor edits the whole verbatim source line (`> …`), so the
+        // replacement carries the quote marker too (identity splice).
+        e.plain_text = "> REPLACED first".to_string();
         let out = splice(body, &e);
         // The *second* line must be byte-identical to the source.
         assert!(
@@ -1416,10 +1397,13 @@ mod tests {
         );
         for e in &items {
             assert!(e.sub_index > 0, "sub_index must be > 0");
+            // C1: `plain_text` is the verbatim source line (bullet + content),
+            // which `splice` writes back identity — assert the bullet survived
+            // in the stored (and spliced) form.
             assert!(
-                e.source_prefix.as_deref() == Some("- "),
-                "source_prefix should be the bullet marker; got {:?}",
-                e.source_prefix
+                e.plain_text.starts_with("- "),
+                "plain_text should carry the verbatim bullet line; got {:?}",
+                e.plain_text
             );
             assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
         }
@@ -1434,10 +1418,12 @@ mod tests {
         let edits = splicible_root_blocks(&doc, body);
         let mid = edits
             .iter()
-            .find(|e| e.plain_text == "item two")
-            .expect("the middle item");
+            .find(|e| e.plain_text == "- item two")
+            .expect("the middle item (verbatim)");
         let mut e = mid.clone();
-        e.plain_text = "REPLACED middle".to_string();
+        // C1: the editor edits the whole verbatim source line (`- …`), so the
+        // replacement carries the bullet too (identity splice).
+        e.plain_text = "- REPLACED middle".to_string();
         let out = splice(body, &e);
         assert!(out.contains("- item one"), "first item changed: {:?}", out);
         assert!(

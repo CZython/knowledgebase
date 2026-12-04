@@ -167,8 +167,39 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     // using `take_while` (they are consecutive — `splicible_root_blocks`
     // iterates `doc.root` in order and appends per-block).
     //
-    // `wysiwyg_editing` is a flat index into `edits`. It is snapshotted ONCE
-    // at the top of the paint pass (same anti-two-fields rule as before).
+    // C2: Up / Down = *line* navigation (previous / next editable line), NOT
+    // caret movement. `edits` is the flat registry of editable lines in
+    // document order, so prev / next is a ±1 flat index (clamped — stop at the
+    // ends, no wrap). We take the key ourselves here and disable the open
+    // TextEdit's vertical-arrow event filter in `paint_widget` so it doesn't
+    // also move its internal caret. Bumping `wysiwyg_split_gen` gives the new
+    // line a fresh widget id (so its egui text buffer is clean and the caret,
+    // which defaults to end-of-text, lands at the end — the sensible C2
+    // default), and `wysiwyg_focus_grab` makes `paint_widget` request focus so
+    // the newly-targeted line deterministically grabs the keyboard.
+    if let Some(cur) = app.state().wysiwyg_editing {
+        let up = ui.ctx().input(|i| i.key_pressed(Key::ArrowUp));
+        let down = ui.ctx().input(|i| i.key_pressed(Key::ArrowDown));
+        if up != down {
+            let target = if up {
+                cur.saturating_sub(1)
+            } else {
+                (cur + 1).min(edits.len().saturating_sub(1))
+            };
+            if target != cur {
+                let st = app.state_mut();
+                st.wysiwyg_editing = Some(target);
+                st.wysiwyg_selected = None;
+                st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+                st.wysiwyg_focus_grab = true;
+            }
+        }
+    }
+
+    // `wysiwyg_editing` is a flat index into `edits`. Snapshotted ONCE at the
+    // top of the paint pass (same anti-two-fields rule as before) — but AFTER
+    // the C2 nav block above, so a nav-driven target change is reflected in
+    // the loop's edit-vs-read decisions.
     let editing = app.state().wysiwyg_editing;
     let mut edit_pos: usize = 0;
     let loop0 = std::time::Instant::now();
@@ -210,8 +241,24 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
                 if let Some(k) = out.toggled {
                     commit_checklist_toggle(app, &prefix, &md_body, edit, k);
                 }
-                if out.edit_requested {
-                    app.state_mut().wysiwyg_editing = Some(flat_pos);
+                // C0: a double-click on the item text opens the *list* editor;
+                // a single-click merely selects it. The checklist is one
+                // splicable block, so "editing that line" == entering edit mode
+                // for `flat_pos` (the whole-list raw-text field).
+                if out.dbl_edit_requested {
+                    if editing.is_some_and(|e| e != flat_pos) {
+                        close_editor_if_dirty(app);
+                    }
+                    let st = app.state_mut();
+                    st.wysiwyg_editing = Some(flat_pos);
+                    st.wysiwyg_selected = None;
+                    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+                    st.wysiwyg_focus_grab = true;
+                } else if out.edit_requested {
+                    if editing.is_some_and(|e| e != flat_pos) {
+                        close_editor_if_dirty(app);
+                    }
+                    app.state_mut().wysiwyg_selected = Some(flat_pos);
                 }
                 continue;
             }
@@ -220,30 +267,38 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
                 let pre_text = edit.plain_text.clone();
                 let mut text = pre_text.clone();
                 let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
-                paint_widget(ui, salt, &mut text, edit);
+                paint_widget(ui, app, salt, &mut text, edit, flat_pos);
                 if text != pre_text {
                     commit_block(app, &prefix, &md_body, &edits, flat_pos, edit, &text);
                 }
                 if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                    app.state_mut().wysiwyg_editing = None;
+                    close_editor_if_dirty(app);
                 }
             } else {
-                let inner = {
+                // READ MODE (C0): rich-render the block, wrap in a selection
+                // highlight Frame (if selected), and overlay a click target
+                // (single-click selects, double-click opens the editor).
+                let selected = app.state().wysiwyg_selected;
+                let frame = frame_for_selection(ui, selected, flat_pos);
+                let scope = frame.show(ui, |ui| {
                     let mut handler = link_handler(app);
-                    ui.scope(|ui| render::paint_single_with(ui, &doc, idx, &mut handler))
-                };
-                let block_rect = inner.response.rect;
-                let click_id = ui.make_persistent_id(("block_edit_read", idx));
-                let clickable = ui.interact(block_rect, click_id, egui::Sense::click());
+                    render::paint_single_with(ui, &doc, idx, &mut handler);
+                });
+                let block_rect = scope.response.rect;
+                let clickable =
+                    line_interact(ui, app, block_rect, ("be_line", idx), flat_pos, editing);
                 if clickable.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if clickable.clicked() {
-                    app.state_mut().wysiwyg_editing = Some(flat_pos);
                 }
             }
         }
     }
+    // NOTE on `wysiwyg_focus_grab`: it is a one-shot flag *consumed* by
+    // `paint_widget` (which clears it when it applies `request_focus`). We do
+    // NOT reset it here, because a double-click opens a line from READ mode
+    // (its `paint_widget` runs the NEXT frame, not this one) — resetting here
+    // would clear the flag before that next-frame `paint_widget` ever reads
+    // it, and the freshly-opened line would never grab keyboard focus.
     if crate::phase_profile_enabled() {
         crate::record_phase_us("be:whole loop (render+derive)", loop0.elapsed().as_micros());
     }
@@ -344,6 +399,89 @@ fn split_frontmatter(body: &str) -> (String, String) {
     )
 }
 
+/// C3: close the currently-open editor and dispatch a Save to disk if the
+/// page is dirty (`save_status == Unsaved`). The live path in `commit` /
+/// `commit_block` has already spliced the text into `open_page.body` on every
+/// keystroke, so the only remaining step is to hit disk — but only when the
+/// page actually changed (the default C3: "save only when the line text
+/// actually changed").
+///
+/// `wysiwyg_selected` is intentionally *not* touched: C0's "selected ≠
+/// editing" model keeps the selected line's highlight until the user clicks
+/// somewhere else.
+fn close_editor_if_dirty(app: &mut App) {
+    app.state_mut().wysiwyg_editing = None;
+    if app.state().save_status == crate::data::SaveStatus::Unsaved {
+        app.save_page();
+    }
+}
+
+/// C0: route a click on a *read-mode* line through the new interaction
+/// model.
+///
+/// - **Double-click**: close + save any *other* open editor (C3), then open
+///   this line's editor (`wysiwyg_editing = Some(flat_pos)`; bumps
+///   `wysiwyg_split_gen` for a fresh widget id so the new line's text buffer
+///   is clean and its caret lands at end-of-text — the C2-friendly default).
+/// - **Single-click** (not part of a double): close + save any *other* open
+///   editor (C3), then select this line (`wysiwyg_selected = Some(flat_pos)`).
+/// - **No click** on this line: keep the existing selection (the caller will
+///   still observe `app.state().wysiwyg_selected` as the snapshot).
+///
+/// Returns a `Response` (the caller uses `.rect` / `.hovered()` for the
+/// highlight + cursor icon); the *state mutation* is driven here.
+fn line_interact(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rect: egui::Rect,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    flat_pos: usize,
+    editing: Option<usize>,
+) -> egui::Response {
+    let id = ui.make_persistent_id(salt);
+    let clickable = ui.interact(rect, id, egui::Sense::click());
+    let dbl = clickable.double_clicked();
+    let single = clickable.clicked() && !dbl;
+    if dbl || single {
+        if dbl {
+            if editing.is_some_and(|e| e != flat_pos) {
+                close_editor_if_dirty(app);
+            }
+            let st = app.state_mut();
+            st.wysiwyg_editing = Some(flat_pos);
+            st.wysiwyg_selected = None;
+            st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+            st.wysiwyg_focus_grab = true;
+        } else {
+            if editing.is_some_and(|e| e != flat_pos) {
+                close_editor_if_dirty(app);
+            }
+            let st = app.state_mut();
+            st.wysiwyg_selected = Some(flat_pos);
+            st.wysiwyg_editing = None;
+        }
+    }
+    clickable
+}
+
+/// C0: wrap a read-mode line's content in a `Frame` whose background fill
+/// is the theme's `selection.bg_fill` when the line is the *selected* line,
+/// and `TRANSPARENT` otherwise. The Frame's fill paints *before* the content
+/// (egui z-order = paint order), so the highlight naturally sits *behind*
+/// the label. `inner_margin` + `rounding` inset the highlight so it reads as
+/// a row rather than a full-width band.
+fn frame_for_selection(ui: &mut egui::Ui, selected: Option<usize>, flat_pos: usize) -> egui::Frame {
+    let fill = if selected == Some(flat_pos) {
+        ui.visuals().selection.bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::same(2))
+        .corner_radius(2)
+}
+
 /// B2: paint a *container* (loose list, quote, table) whose editable content
 /// is split into per-sub-unit edits (one `BlockEdit` per item / quote line /
 /// table row).
@@ -370,6 +508,7 @@ fn paint_container(
     sub_positions: &[usize],
     editing: Option<usize>,
 ) {
+    let selected = app.state().wysiwyg_selected;
     for flat_pos in sub_positions {
         let edit = &edits[*flat_pos];
         if Some(*flat_pos) == editing {
@@ -377,44 +516,46 @@ fn paint_container(
             let pre_text = edit.plain_text.clone();
             let mut text = pre_text.clone();
             let salt: (usize, usize) = (edit.root_idx, app.state().wysiwyg_split_gen);
-            paint_widget(ui, salt, &mut text, edit);
+            paint_widget(ui, app, salt, &mut text, edit, *flat_pos);
             if text != pre_text {
                 commit(app, prefix, md_body, edit, &text);
             }
             if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                app.state_mut().wysiwyg_editing = None;
+                close_editor_if_dirty(app);
             }
         } else {
-            // READ MODE: show the unit's text (plain, markup-stripped for
-            // list-item / quote-line; verbatim source line for table rows) as
-            // a label; overlay a click target on the label's rect.
-            let inner = ui.scope(|ui| {
-                match edit.kind {
-                    BlockKind::ListItem | BlockKind::QuoteLine => {
-                        if let Some(bp) = edit.source_prefix.as_deref() {
-                            ui.weak(bp);
-                        }
-                        ui.label(&edit.plain_text);
-                    }
-                    _ => {
-                        // TableRow: plain_text is the verbatim source line
-                        // (pipes included). Show it as a code-style label so
-                        // the user can see the table form they are editing.
-                        ui.monospace(&edit.plain_text);
-                    }
-                }
-            });
-            let rect = inner.response.rect;
-            let click_id =
-                ui.make_persistent_id(("block_edit_read_sub", (edit.root_idx, edit.sub_index)));
-            let clickable = ui.interact(rect, click_id, egui::Sense::click());
+            // READ MODE (C1): the sub-unit's `plain_text` is the **verbatim
+            // source line** (list-item bullet/task box, `>` quote marker, or
+            // `| … |` table row) — show it as a code-style label so the user
+            // sees the raw form they'll be editing. Wrap in a selection
+            // highlight Frame (C0) and overlay a click target on the label's
+            // rect (C0: single-click selects, double-click opens the editor).
+            let frame = frame_for_selection(ui, selected, *flat_pos);
+            let scope = frame.show(ui, |ui| ui.monospace(&edit.plain_text));
+            let rect = scope.response.rect;
+            let clickable = line_interact(
+                ui,
+                app,
+                rect,
+                ("be_line_sub", (edit.root_idx, edit.sub_index)),
+                *flat_pos,
+                editing,
+            );
             if clickable.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if clickable.clicked() {
-                app.state_mut().wysiwyg_editing = Some(*flat_pos);
-            }
         }
+    }
+}
+
+/// C2: the vertical-arrow events we *don't* want the TextEdit to consume —
+/// they should bubble up to `paint` so we can re-route them to line
+/// navigation. Left / Right / Tab / Escape stay with the field (egui default
+/// caret + our own Escape-to-close path in the caller).
+fn line_nav_event_filter() -> egui::EventFilter {
+    egui::EventFilter {
+        vertical_arrows: false,
+        ..Default::default()
     }
 }
 
@@ -424,31 +565,57 @@ fn paint_container(
 /// available width (the parent `ui.vertical` scope in `preview::paint`
 /// provides the finite width allocation). egui mutates `text` in place on
 /// user input.
-fn paint_widget(ui: &mut egui::Ui, salt: (usize, usize), text: &mut String, edit: &BlockEdit) {
-    match &edit.kind {
+///
+/// C2: every field gets `event_filter(vertical_arrows: false)` so Up / Down
+/// bubble to `paint` (which re-routes them to line nav). `cursor_at_end(true)`
+/// (the egui default) is explicit so a fresh widget — bumped
+/// `wysiwyg_split_gen` gives a fresh id — places its caret at the end of the
+/// text, *not* the beginning (a reasonable C2 default). `wysiwyg_focus_grab`
+/// (a one-shot flag, see `state.rs`) drives `Response::request_focus` so the
+/// newly-targeted line deterministically grabs keyboard focus.
+fn paint_widget(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    salt: (usize, usize),
+    text: &mut String,
+    edit: &BlockEdit,
+    flat_pos: usize,
+) -> egui::Response {
+    let focus_grab_now =
+        app.state().wysiwyg_focus_grab && app.state().wysiwyg_editing == Some(flat_pos);
+    if focus_grab_now {
+        app.state_mut().wysiwyg_focus_grab = false;
+    }
+    let resp = match &edit.kind {
         super::splice::BlockKind::Heading(level) => {
             // BUG 3: headings render *multiline* so Enter inserts a `\n`
             // (and the commit path splits the block) instead of losing focus
             // the way a singleline field's Enter does.
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::multiline(text)
                     .id_salt(salt)
                     .font(egui::FontId::proportional(heading_size(*level)))
                     .hint_text("heading")
                     .desired_width(f32::INFINITY)
-                    .desired_rows(1),
+                    .desired_rows(1)
+                    .event_filter(line_nav_event_filter())
+                    .cursor_at_end(true),
             );
             ui.add_space(8.0);
+            r
         }
         super::splice::BlockKind::Paragraph => {
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::multiline(text)
                     .id_salt(salt)
                     .hint_text("paragraph")
                     .desired_width(f32::INFINITY)
-                    .desired_rows(1),
+                    .desired_rows(1)
+                    .event_filter(line_nav_event_filter())
+                    .cursor_at_end(true),
             );
             ui.add_space(8.0);
+            r
         }
         super::splice::BlockKind::Code { lang, fenced } => {
             if *fenced {
@@ -456,51 +623,63 @@ fn paint_widget(ui: &mut egui::Ui, salt: (usize, usize), text: &mut String, edit
                     ui.weak(l.as_str());
                 }
             }
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::multiline(text)
                     .id_salt(salt)
                     .code_editor()
                     .hint_text("code")
                     .desired_width(f32::INFINITY)
-                    .desired_rows(4),
+                    .desired_rows(4)
+                    .event_filter(line_nav_event_filter())
+                    .cursor_at_end(true),
             );
             ui.add_space(10.0);
+            r
         }
         super::splice::BlockKind::List { .. } => {
             // A whole simple list is one multiline field: the marker-less item
             // texts, one per line. Enter adds a new line (a new list item),
             // ↑/↓ move the caret between lines — the plain-text field gives
             // both for free (PLAN-GUI §8 WYSIWYG list editing).
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::multiline(text)
                     .id_salt(salt)
                     .hint_text("list item, one per line — Enter for a new item")
                     .desired_width(f32::INFINITY)
-                    .desired_rows(1),
+                    .desired_rows(1)
+                    .event_filter(line_nav_event_filter())
+                    .cursor_at_end(true),
             );
             ui.add_space(8.0);
+            r
         }
         super::splice::BlockKind::ListItem
         | super::splice::BlockKind::QuoteLine
         | super::splice::BlockKind::TableRow => {
-            // B2: a single line inside a container (loose list item, quote
-            // line, table row). The text is the *line's* plain content — for
-            // the list-item / quote-line case that is marker-stripped content
-            // (the prefix re-applies on save via `source_prefix`); for the
-            // table-row case it is the **verbatim source line** (pipes
-            // included, since the B2 per-row decision treats the line as the
-            // editable unit). Render a single-line field that fills the width
-            // of its container (the parent paint path already wraps the
-            // sub-unit in an indented vertical scope, as the renderer does).
-            ui.add(
+            // B2/C1: a single line inside a container (loose list item, quote
+            // line, table row). Under C1 the `text` is the **verbatim source
+            // line** for *every* sub-unit (bullet/task box + content, `>` +
+            // content, or a `| … |` row) — the raw form the user edits — and
+            // `splice` writes it back identity. Render a single-line field that
+            // fills the width of its container (the parent paint path already
+            // wraps the sub-unit in an indented vertical scope, as the
+            // renderer does).
+            let r = ui.add(
                 egui::TextEdit::singleline(text)
                     .id_salt(salt)
                     .hint_text("loose list item / quote line / table row")
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .event_filter(line_nav_event_filter())
+                    .cursor_at_end(true),
             );
             ui.add_space(4.0);
+            r
         }
+    };
+    if focus_grab_now {
+        resp.request_focus();
     }
+    resp
 }
 
 /// Re-splice the edited content into the body-relative slice and write the
@@ -874,10 +1053,11 @@ mod tests {
         });
     }
 
-    /// B2 commit: editing a *loose list item* via the container commit path
-    /// (the `commit` helper, which the `paint_container` edit-mode branch
-    /// calls) re-applies the `source_prefix` to the single line and splices
-    /// into the body — the sibling items are byte-identical.
+    /// C1 commit: editing a *loose list item* (the `commit` helper, which the
+    /// `paint_container` edit-mode branch calls) splices the **verbatim** line
+    /// (`- …`) identity into the body — no marker re-application; the sibling
+    /// items are byte-identical. The user edits the whole raw line, so the
+    /// committed text carries the bullet too.
     #[test]
     fn b2_loose_list_item_commit_via_commit_helper() {
         let body = "- item one\n\n- item two\n\n- item three\n";
@@ -887,9 +1067,9 @@ mod tests {
         let edits = splicible_root_blocks(&doc, &md_body);
         let item_two = edits
             .iter()
-            .find(|e| e.plain_text == "item two")
-            .expect("the middle item");
-        commit(&mut app, &prefix, &md_body, item_two, "REPLACED middle");
+            .find(|e| e.plain_text == "- item two")
+            .expect("the middle item (verbatim line)");
+        commit(&mut app, &prefix, &md_body, item_two, "- REPLACED middle");
         let new_body = app
             .state()
             .open_page
@@ -921,8 +1101,9 @@ mod tests {
         );
     }
 
-    /// B2 commit: a *quote line* edit re-applies the `> ` prefix and splices
-    /// the single line — siblings are byte-identical.
+    /// C1 commit: a *quote line* edit splices the **verbatim** source line
+    /// (`> …`) identity — no marker re-application; the sibling line is
+    /// byte-identical. The user edits the whole raw line, marker included.
     #[test]
     fn b2_quote_line_commit_via_commit_helper() {
         let body = "> first\n> second\n";
@@ -932,9 +1113,9 @@ mod tests {
         let edits = splicible_root_blocks(&doc, &md_body);
         let first = edits
             .iter()
-            .find(|e| e.plain_text == "first")
-            .expect("the first quote line");
-        commit(&mut app, &prefix, &md_body, first, "REPLACED first");
+            .find(|e| e.plain_text == "> first")
+            .expect("the first quote line (verbatim)");
+        commit(&mut app, &prefix, &md_body, first, "> REPLACED first");
         let new_body = app
             .state()
             .open_page

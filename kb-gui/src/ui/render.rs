@@ -423,8 +423,12 @@ fn paint_list_item<H: FnMut(&str) -> bool + ?Sized>(
 pub struct ChecklistInteraction {
     /// 0-based item index the user clicked the checkbox on, or `None`.
     pub toggled: Option<usize>,
-    /// `true` if the user clicked the item's text (requesting edit mode).
+    /// `true` if the user *single*-clicked the item's text (select; the
+    /// caller decides what "select" means for a checklist).
     pub edit_requested: bool,
+    /// `true` if the user *double*-clicked the item's text (enter edit mode).
+    /// C0: double-click is the action that opens the editor.
+    pub dbl_edit_requested: bool,
 }
 
 /// Paint a top-level `Block::List` as a **checklist**: toggleable checkboxes
@@ -486,7 +490,13 @@ pub fn paint_checklist<H: FnMut(&str) -> bool + ?Sized>(
             ui.make_persistent_id(("checklist_item", list_idx, i)),
             egui::Sense::click(),
         );
-        if item_clickable.clicked() {
+        // C0: single-click selects, double-click opens the editor. Detect
+        // both on the same hit-target; a double-click is always also a
+        // click, so check `double_clicked` first and only mark the
+        // single-click flag when it's NOT a double.
+        if item_clickable.double_clicked() {
+            out.dbl_edit_requested = true;
+        } else if item_clickable.clicked() {
             out.edit_requested = true;
         }
         if item_clickable.hovered() {
@@ -506,9 +516,11 @@ pub fn paint_checklist<H: FnMut(&str) -> bool + ?Sized>(
                     // The box-clickable and the item-clickable both register
                     // a click on the same point (egui `Ui::interact` does not
                     // exclusive-claim a rect). Suppress the redundant
-                    // `edit_requested` so the commit layer toggles the marker
-                    // and does NOT also repoint the WYSIWYG edit target.
+                    // `edit_requested` / `dbl_edit_requested` so the commit
+                    // layer toggles the marker and does NOT also repoint the
+                    // WYSIWYG edit target.
                     out.edit_requested = false;
+                    out.dbl_edit_requested = false;
                 }
                 if box_clickable.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
