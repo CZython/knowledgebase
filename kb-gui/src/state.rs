@@ -554,12 +554,25 @@ pub struct AppState {
     /// switches it to edit mode; clicking a different block switches the
     /// focus. Resets to `None` on page switch.
     pub wysiwyg_editing: Option<usize>,
-    /// WYSIWYG (BUG 3): bumped after every split-on-Enter so the `TextEdit`s'
-    /// `id_salt` — and therefore their egui-backed text buffers — are reset for
-    /// the next frame. Without this, the stale single-field buffer would
-    /// re-insert the `\n` we just consumed (the `split_paragraph` path in
-    /// `block_edit::commit_block`). `0` at startup.
+    /// WYSIWYG (BUG 3 / C2): bumped after every navigation (C2 Up/Down line
+    /// switch) and split-on-Enter so the `TextEdit`s' `id_salt` — and therefore
+    /// their egui-backed text buffers — are reset for the next frame. The
+    /// per-field `cursor_at_end(true)` (C2 "caret at end on switch") then places
+    /// the caret at the end of the freshly-focused line. `0` at startup.
     pub wysiwyg_split_gen: usize,
+    /// C0: the line (flat index into the splicable-subset `edits`) the user
+    /// has *selected* (highlighted) but is not editing. Single-click a line in
+    /// read mode selects it; double-click enters edit for it. Mutually
+    /// exclusive with `wysiwyg_editing` (opening an editor clears it).
+    /// Resets to `None` with `wysiwyg_editing` on page switch / mode toggle.
+    pub wysiwyg_selected: Option<usize>,
+    /// C2 one-shot flag: when `true`, the next TextEdit that paints in edit
+    /// mode calls `Response::request_focus()` so a Up/Down navigation
+    /// (which changes `wysiwyg_editing` without a click) deterministically
+    /// grabs keyboard focus for the newly-targeted line. Consumed (set back to
+    /// `false`) by the first edit-mode TextEdit that runs after it is set —
+    /// typically the very next frame, once the navigation target has painted.
+    pub wysiwyg_focus_grab: bool,
     /// The Settings modal (PLAN-GUI §6.12) is open. Toggled via the ☰
     /// menu, the `Manage collections` rail action, or `Cmd/Ctrl+,`.
     pub settings_open: bool,
@@ -637,6 +650,8 @@ impl AppState {
             inspector: InspectorState::default(),
             wysiwyg_editing: None,
             wysiwyg_split_gen: 0,
+            wysiwyg_selected: None,
+            wysiwyg_focus_grab: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
             settings_roots: None,

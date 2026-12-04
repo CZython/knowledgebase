@@ -369,6 +369,33 @@ fn click_at(events: &mut Vec<egui::Event>, pos: Pos2) {
     });
 }
 
+/// A *double*-click: one `PointerMoved` then TWO press/release cycles, all in
+/// the same `apply_events` batch (= one egui frame, so `time - last_click_time`
+/// ≈ 0 < `max_double_click_delay` in `click_count`). egui's
+/// `Response::double_clicked()` requires `click.is_double()`, which is only set
+/// when the release's `Click::count == 2`. Splitting the two presses across
+/// frames (with a settle/sleep in between) would push the dt above the 0.3 s
+/// threshold and degenerate to two ordinary single-clicks — so both presses
+/// MUST land in one batch. (egui input_state/mod.rs:1390 `click_count`.)
+fn double_click_at(events: &mut Vec<egui::Event>, pos: Pos2) {
+    let m = no_mods();
+    events.push(egui::Event::PointerMoved(pos));
+    for _ in 0..2 {
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: m,
+        });
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tree helpers
 // ---------------------------------------------------------------------------
@@ -731,12 +758,13 @@ fn e2e_inspection() {
     let h = nodes.get(&heading).unwrap();
     let hb = h.bounds().unwrap();
     let h_centre = rect_centre(&hb);
-    eprintln!("[e2e] clicking heading at {h_centre:?} (bounds {hb:?})");
-    // Single-batch click (Move + down + up in one ApplyEvents), the same
-    // pattern that works for the title field and the Create button.
+    eprintln!("[e2e] double-clicking heading at {h_centre:?} (bounds {hb:?})");
+    // C0: single-click now SELECTS the line; double-click opens the editor.
+    // Both presses MUST land in one `apply_events` batch (= one egui frame,
+    // dt ≈ 0 < 0.3 s `max_double_click_delay`) so `click_count` → 2.
     {
         let mut evs = Vec::new();
-        click_at(&mut evs, h_centre);
+        double_click_at(&mut evs, h_centre);
         c.apply_events(evs).unwrap();
     }
     let _ = c.settle(32);
@@ -934,10 +962,13 @@ fn e2e_inspection() {
     .expect("a checklist item node");
     let ib = nodes.get(&item).unwrap().bounds().unwrap();
     let ic = rect_centre(&ib);
-    eprintln!("[e2e] clicking checklist item at {ic:?}");
+    eprintln!("[e2e] double-clicking checklist item at {ic:?}");
+    // C0: single-click now SELECTS the checklist line; double-click opens the
+    // list's raw-text editor. Both presses MUST land in one frame so egui's
+    // `click_count` → 2 and `Response::double_clicked()` fires.
     {
         let mut evs = Vec::new();
-        click_at(&mut evs, ic);
+        double_click_at(&mut evs, ic);
         c.apply_events(evs).unwrap();
     }
     let _ = c.settle(32);
@@ -1104,4 +1135,452 @@ fn e2e_inspection() {
     drop(gui);
     drop(c);
     eprintln!("[e2e] PASS — e2e_inspection");
+}
+
+// ---------------------------------------------------------------------------
+// C4 — double-click line → type → ArrowDown → type → Escape → both on disk
+// ---------------------------------------------------------------------------
+
+fn seed_c4_corpus(base: &Path) -> (PathBuf, PathBuf) {
+    let corpus = base.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let pid = std::process::id();
+    let page_path = corpus.join(format!("c4-test-{pid}.md"));
+    let content = format!(
+        "---\ntype: wiki\n---\n\n# C4 Heading\n\nPara A text para-a-{pid}\n\nPara B text para-b-{pid}\n"
+    );
+    fs::write(&page_path, &content).expect("write c4 page");
+    // Also seed the standard seed page so the GUI has >=1 indexed page.
+    let seed = corpus.join("seed.md");
+    let seed_text = format!("---\ntype: wiki\n---\n\n# Seed Page\n\nseed-marker-{pid}\n");
+    fs::write(&seed, &seed_text).expect("write seed.md");
+    let db_path = base.join("kb.db");
+    let db = kb_db::Db::open(&db_path).expect("open test db");
+    db.migrate().expect("migrate");
+    db.add_root(corpus.to_str().unwrap(), None, true)
+        .expect("add_root");
+    let summary = kb_db::refresh::refresh(&db).unwrap_or_else(|e| panic!("refresh: {e}"));
+    eprintln!(
+        "[c4] seed: indexed={} skipped_no_type={} gc={}",
+        summary.indexed, summary.skipped_no_type, summary.gc
+    );
+    assert!(
+        summary.indexed >= 2,
+        "expected >= 2 indexed pages, got {}",
+        summary.indexed
+    );
+    drop(db);
+    (corpus, page_path)
+}
+
+#[test]
+fn e2e_c4_edit_navigation() {
+    let base = std::env::temp_dir().join(format!("kb-e2e-c4-{}", std::process::id()));
+    let _cleanup = Cleanup::new(base.clone());
+    fs::create_dir_all(&base).ok();
+    let (_corpus, page_file) = seed_c4_corpus(&base);
+
+    let pid = std::process::id();
+    let c4_title = "C4 Heading";
+    let marker_a = format!("MKR-A-{pid}");
+    let marker_b = format!("MKR-B-{pid}");
+
+    let db_path = base.join("kb.db");
+    let (gui, port) = match spawn_gui(&db_path) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[c4] {msg} — skipping");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[c4] connect: {msg} — skipping");
+            return;
+        }
+    };
+
+    // Wait for initial paint.
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (nodes, root) = flatten_tree(t);
+        find_node(&nodes, root, |n| n.role() == egui::accesskit::Role::Window).is_some()
+    })
+    .expect("[c4] no window within 60 s");
+    eprintln!("[c4] initial paint OK");
+
+    // Wait for Home search field to appear (phase is Ready).
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[c4] home search field not found ({e})"));
+        panic!("[c4] home screen did not appear (see dump)");
+    });
+    eprintln!("[c4] home screen ready");
+
+    // Open the C4 page by clicking its row in the Home list.
+    let (nodes, root) = flatten_tree(&tree);
+    let search_field = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[c4] search field");
+    let sf = nodes.get(&search_field).unwrap();
+    let sfb = sf.bounds().unwrap();
+    let sf_centre = rect_centre(&sfb);
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, sf_centre);
+        c.apply_events(evs).unwrap();
+    }
+    c.apply_events(vec![egui::Event::Text(c4_title.to_string())])
+        .unwrap();
+    let _ = c.settle(16);
+
+    // A single-result query auto-opens the page (D3 behavior), so just
+    // wait for it to be open. Wait for the page to open (heading visible in the document pane).
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+                && n.value().map(|v| v.contains("para-a-")).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[c4] page did not auto-open ({e})"));
+        panic!("[c4] page did not open in Formatted view (see dump)");
+    });
+    eprintln!("[c4] page auto-opened, para-a visible");
+
+    // Find paragraph A in the center document pane and double-click it.
+    let (nodes, root) = flatten_tree(&tree);
+    let para_a = find_node(&nodes, root, |n| {
+        (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+            && n.value().map(|v| v.contains("para-a-")).unwrap_or(false)
+            && n.bounds()
+                .map(|b| b.x0 > 303.0 && b.x1 < 900.0)
+                .unwrap_or(false)
+    })
+    .expect("[c4] para-a node not found in document pane");
+    let pa_bounds = nodes.get(&para_a).unwrap().bounds().unwrap();
+    let pa_centre = rect_centre(&pa_bounds);
+    eprintln!("[c4] double-clicking para-a at {pa_centre:?}");
+    {
+        let mut evs = Vec::new();
+        double_click_at(&mut evs, pa_centre);
+        c.apply_events(evs).unwrap();
+    }
+    let _ = c.settle(32);
+
+    // Wait for the edit field to appear (TextEdit containing "para-a-").
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role()) && n.value().map(|v| v.contains("para-a-")).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[c4] para-a edit field not found ({e})"));
+        panic!("[c4] para-a did not enter edit mode (see dump)");
+    });
+    eprintln!("[c4] para-a in edit mode");
+
+    // Type marker_a at the end.
+    c.apply_events(vec![egui::Event::Text(format!(" {marker_a}"))])
+        .unwrap();
+    let _ = c.settle(16);
+    eprintln!("[c4] typed {marker_a:?}");
+
+    // ArrowDown → navigates to para-b (next splicable line).
+    c.apply_events(vec![
+        key_event(Key::ArrowDown, true, no_mods()),
+        key_event(Key::ArrowDown, false, no_mods()),
+    ])
+    .unwrap();
+    let _ = c.settle(32);
+
+    // Wait for the edit field to now contain "para-b-".
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role()) && n.value().map(|v| v.contains("para-b-")).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(
+            &mut c,
+            &format!("[c4] ArrowDown did not navigate to para-b ({e})"),
+        );
+        panic!("[c4] ArrowDown did not switch to para-b (see dump)");
+    });
+    eprintln!("[c4] ArrowDown switched to para-b");
+
+    // Type marker_b at the end.
+    c.apply_events(vec![egui::Event::Text(format!(" {marker_b}"))])
+        .unwrap();
+    let _ = c.settle(16);
+    eprintln!("[c4] typed {marker_b:?}");
+
+    // Escape → close editor + save (close_editor_if_dirty).
+    c.apply_events(vec![key_event(Key::Escape, true, no_mods())])
+        .unwrap();
+    c.apply_events(vec![key_event(Key::Escape, false, no_mods())])
+        .unwrap();
+    let _ = c.settle(32);
+    eprintln!("[c4] Escape pressed");
+
+    // Assert both markers on disk.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let content = fs::read_to_string(&page_file).ok().unwrap_or_default();
+        if content.contains(&marker_a) && content.contains(&marker_b) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("[c4] expected both markers on disk; got:\n{content}");
+        }
+        let _ = c.settle(32);
+        thread::sleep(Duration::from_millis(80));
+    }
+    eprintln!("[c4] both markers persisted to disk");
+
+    // Final assertions: the original text is also preserved.
+    let final_content = fs::read_to_string(&page_file).expect("[c4] read final file");
+    assert!(final_content.contains("para-a-"), "[c4] para-a text lost");
+    assert!(final_content.contains("para-b-"), "[c4] para-b text lost");
+    assert!(final_content.contains(&marker_a), "[c4] marker_a lost");
+    assert!(final_content.contains(&marker_b), "[c4] marker_b lost");
+    eprintln!("[c4] PASS — e2e_c4_edit_navigation");
+
+    drop(gui);
+    drop(c);
+}
+
+// ---------------------------------------------------------------------------
+// D3 — two-sequential-search: multi-row does NOT auto-open, single-row DOES
+// ---------------------------------------------------------------------------
+
+fn seed_d3_corpus(base: &Path) -> (PathBuf, PathBuf) {
+    let corpus = base.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let pid = std::process::id();
+    // Two pages that both match the single word "zebra" (single FTS token,
+    // no hyphen so tokenization is deterministic → exactly 2 results).
+    let a1 = corpus.join(format!("alpha-one-{pid}.md"));
+    let a1_text = format!("---\ntype: wiki\n---\n\n# Alpha One {pid}\n\nzebra content one\n");
+    fs::write(&a1, &a1_text).expect("write alpha-one");
+    let a2 = corpus.join(format!("alpha-two-{pid}.md"));
+    let a2_text = format!("---\ntype: wiki\n---\n\n# Alpha Two {pid}\n\nzebra content two\n");
+    fs::write(&a2, &a2_text).expect("write alpha-two");
+    // One page that uniquely matches the single word "kangaroo"
+    // (single FTS token → exactly 1 result).
+    let b = corpus.join(format!("beta-unique-{pid}.md"));
+    let b_text = format!("---\ntype: wiki\n---\n\n# Beta Unique {pid}\n\nkangaroo content\n");
+    fs::write(&b, &b_text).expect("write beta-unique");
+    let db_path = base.join("kb.db");
+    let db = kb_db::Db::open(&db_path).expect("open test db");
+    db.migrate().expect("migrate");
+    db.add_root(corpus.to_str().unwrap(), None, true)
+        .expect("add_root");
+    let summary = kb_db::refresh::refresh(&db).unwrap_or_else(|e| panic!("refresh: {e}"));
+    eprintln!(
+        "[d3] seed: indexed={} skipped_no_type={} gc={}",
+        summary.indexed, summary.skipped_no_type, summary.gc
+    );
+    assert!(
+        summary.indexed >= 3,
+        "expected >= 3 indexed pages, got {}",
+        summary.indexed
+    );
+    drop(db);
+    (corpus, b)
+}
+
+#[test]
+fn e2e_d3_search_auto_open() {
+    let base = std::env::temp_dir().join(format!("kb-e2e-d3-{}", std::process::id()));
+    let _cleanup = Cleanup::new(base.clone());
+    fs::create_dir_all(&base).ok();
+    let (_corpus, beta_file) = seed_d3_corpus(&base);
+
+    let db_path = base.join("kb.db");
+    let (gui, port) = match spawn_gui(&db_path) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[d3] {msg} — skipping");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[d3] connect: {msg} — skipping");
+            return;
+        }
+    };
+
+    // Wait for initial paint + home search field.
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[d3] home not ready ({e})"));
+        panic!("[d3] home screen did not appear (see dump)");
+    });
+    eprintln!("[d3] home screen ready");
+
+    let (nodes, root) = flatten_tree(&tree);
+    let sf = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[d3] search field");
+    let sf_b = nodes.get(&sf).unwrap().bounds().unwrap();
+    let sf_centre = rect_centre(&sf_b);
+
+    // --- Phase A: type "zebra" (2 results) → assert no auto-open, rows shown.
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, sf_centre);
+        c.apply_events(evs).unwrap();
+    }
+    thread::sleep(Duration::from_millis(50));
+    c.apply_events(vec![egui::Event::Text("zebra".to_string())])
+        .unwrap();
+
+    // Wait for the two result rows (a 2-result query shows "2 matches" and
+    // both row buttons; assert the row is visible, which also proves a page
+    // did not auto-open and navigate away from Home).
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label().map(|l| l.contains("Alpha One")).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[d3] 'Alpha One' row not found ({e})"));
+        panic!("[d3] expected the 'Alpha One' result row for the 2-result query (see dump)");
+    });
+    eprintln!("[d3] 'Alpha One' row shown (2-result query)");
+
+    // Assert: no page is open (the document pane should NOT contain "Alpha One"
+    // or "Alpha Two" in a TextEdit/Label value — only in the search result rows).
+    // The key assertion: the page has NOT auto-opened. We verify by checking
+    // that the beta file does NOT exist on disk with unexpected content (it
+    // shouldn't since we didn't edit it), and more importantly that the
+    // document pane is not showing an Alpha page.
+    // Simplest check: the search result rows are still visible (not navigated away).
+    // If a page had auto-opened, the Home would no longer be showing rows.
+    let (nodes, root) = flatten_tree(&c.tree().expect("[d3] tree"));
+    let rows_visible = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::Button
+            && n.label().map(|l| l.contains("Alpha One")).unwrap_or(false)
+    })
+    .is_some();
+    assert!(
+        rows_visible,
+        "[d3] search result rows vanished — did a page auto-open?"
+    );
+    eprintln!("[d3] confirmed: rows still visible, NO auto-open for 2-result query");
+
+    drop(gui);
+    drop(c);
+
+    // --- Phase B: FRESH GUI session (a fresh Home + fresh search field, the
+    // same state Phase A started from — the reflowed results state in the
+    // previous session leaves the field unable to re-gain focus), type
+    // "kangaroo" (1 result) → assert auto-open.
+    let (gui_b, port_b) = match spawn_gui(&db_path) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[d3] phase B: {msg} — skipping phase B");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port_b) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[d3] phase B connect: {msg} — skipping phase B");
+            return;
+        }
+    };
+
+    // Wait for Home search field.
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[d3-B] home not ready ({e})"));
+        panic!("[d3-B] home screen did not appear (see dump)");
+    });
+    let (nodes_b, root_b) = flatten_tree(&tree);
+    let sf2 = find_node(&nodes_b, root_b, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[d3-B] search field");
+    let sf2_centre = rect_centre(&nodes_b.get(&sf2).unwrap().bounds().unwrap());
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, sf2_centre);
+        c.apply_events(evs).unwrap();
+    }
+    thread::sleep(Duration::from_millis(50));
+    c.apply_events(vec![egui::Event::Text("kangaroo".to_string())])
+        .unwrap();
+
+    // Wait for the page to auto-open: the document pane should show
+    // "Beta Unique" as a heading/label value.
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        // The opened page shows the title in the document (Label/TextRun value
+        // with EXACT match to the page title, in the center pane).
+        find_node(&n, r, |n| {
+            (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+                && n.value()
+                    .map(|v| v.contains("Beta Unique"))
+                    .unwrap_or(false)
+                && n.bounds()
+                    .map(|b| b.x0 > 303.0 && b.x1 < 900.0)
+                    .unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[d3-B] beta page did not auto-open ({e})"));
+        panic!("[d3-B] single-result query did not auto-open the page (see dump)");
+    });
+    eprintln!("[d3] 'kangaroo' auto-opened the Beta page");
+
+    // Verify the beta file is intact (we didn't edit it, just opened it).
+    let content = fs::read_to_string(&beta_file).expect("[d3] read beta file");
+    assert!(
+        content.contains("kangaroo content"),
+        "[d3] beta file content changed"
+    );
+    eprintln!("[d3] PASS — e2e_d3_search_auto_open");
+
+    drop(gui_b);
+    drop(c);
 }

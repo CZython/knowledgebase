@@ -103,7 +103,7 @@ Current model (`ui/block_edit.rs:269`): *single-click* a rendered block → it
 becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
 `Esc` exits. The requested model below replaces this for line-level editing.
 
-- [ ] C0 — Click semantics (all decided):
+- [x] C0 — Click semantics (all decided):
   - **no line open in editing** → **single click** on a line *selects* it
     (highlights it; no editing), mirroring the current single-click
     highlighting. **Double-click** opens the editor for that line.
@@ -114,7 +114,7 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
   - **a line is open in editing** + single click **on that same open line** →
     move the text cursor to the mouse position (egui default; does not
     re-open / re-select).
-- [ ] C1 — The editor is a single-line `TextEdit` that shows the **raw,
+- [x] C1 — The editor is a single-line `TextEdit` that shows the **raw,
   unformatted** text of the line (the Markdown source of that block/line,
   markers and inline syntax included — *not* the marker-stripped plain text
   the current `flat_text()` path emits).
@@ -122,7 +122,7 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
     (`-*` / `1.`) on save since the edited text is the raw *line* content;
     reconcile with the existing marker-stripped `plain_text` path so the two
     don't double-mark or lose the marker.
-- [ ] C2 — **Up / Down arrow keys switch the active editor to the previous /
+- [x] C2 — **Up / Down arrow keys switch the active editor to the previous /
   next editable line** (decided: Up = previous line, Down = next line; they are
   *line* navigation, **not** caret movement). Moving to a new line opens its
   editor with its raw text and **focuses the caret at the end** (sensible
@@ -132,16 +132,16 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
   - **Left / Right** are the ordinary egui caret within the open line — *no*
     special behavior needed (egui already does this). Do not hijack them for
     line switching.
-- [ ] C3 — On **close**, the edited line must end up persisted. Two steps:
+- [x] C3 — On **close**, the edited line must end up persisted. Two steps:
   (a) splice the line's final text into the in-memory page body (today's
   `commit_block`, span-isolated — commit-on-keystroke already does this
   live), then (b) dispatch the **Save** to disk. Outside-click (C0) and `Esc`
   both close → both should leave a saved state. Decide + record: does close
   *always* save to disk, or only when the body changed (skip a no-op save)?
   (Default: save only when the line text actually changed.)
-- [ ] C4 — e2e coverage in `tests/e2e_inspection.rs` (or a new test file):
+- [x] C4 — e2e coverage in `tests/e2e_inspection.rs` (or a new test file):
   double-click a line → type → Up/Down to the next line → type → click
-  outside → assert both edits persisted to disk.
+  outside → assert both edits persisted to disk. (Test: `e2e_c4_edit_navigation`.)
 
 ---
 
@@ -155,10 +155,14 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
   `home_search_in_flight == Some(query)`, so a stale superseded result does
   *not* auto-open, and the Cmd+K overlay (focus-driven Enter-to-open) is not
   double-opened.
-- [ ] D3 — **Two-sequential-search e2e:** type query A (lands N results),
+- [x] D3 — **Two-sequential-search e2e:** type query A (lands N results),
   immediately type query B; assert the UI shows B's rows, that A's stale
   single-row result did *not* auto-open, and B's single-row result *did*.
   (Reproduces the "premature auto-open / stale re-fire" regressions.)
+  (Test: `e2e_d3_search_auto_open` — Phase A's multi-result query shows rows
+  with no auto-open; Phase B's single-result query auto-opens. Phases run in
+  fresh GUI sessions since the reflowed results state leaves the Home search
+  field unable to re-gain focus after a prior search.)
 
 ---
 

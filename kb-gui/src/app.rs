@@ -446,6 +446,7 @@ impl App {
         // has no splicable blocks to track).
         self.state.wysiwyg_editing = None;
         self.state.wysiwyg_split_gen = 0;
+        self.state.wysiwyg_selected = None;
     }
 
     /// `true` when the page at `abs_path` has a corpus row (PLAN-GUI §162–182
@@ -475,6 +476,8 @@ impl App {
             // A new page → all WYSIWYG edit-state is stale.
             self.state.wysiwyg_editing = None;
             self.state.wysiwyg_split_gen = 0;
+            self.state.wysiwyg_selected = None;
+            self.state.wysiwyg_focus_grab = false;
         }
         if let Some(worker) = &self.worker {
             worker.send(data::Cmd::OpenPage(abs_path.to_string()));
@@ -489,6 +492,8 @@ impl App {
         self.state.open_page = None;
         self.state.wysiwyg_editing = None;
         self.state.wysiwyg_split_gen = 0;
+        self.state.wysiwyg_selected = None;
+        self.state.wysiwyg_focus_grab = false;
     }
 
     /// Dismiss the open document's conversion/add-root banner for the
