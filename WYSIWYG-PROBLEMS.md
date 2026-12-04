@@ -66,34 +66,36 @@ Today (see `ui/splice.rs:135` `tight_list_span_for`, `ui/block_edit.rs:371`,
 
 ### B1 — Checklist: clickable checkboxes (+ special-case markers)
 
-- [ ] Render each checklist item with a **real, clickable checkbox** whose
+- [x] Render each checklist item with a **real, clickable checkbox** whose
   checked state is editable in place and persists on save.
-- [ ] **Special-case markers** `[… ]` where the single character is one of
+- [x] **Special-case markers** `[…]` where the single character is one of
   `i  ?  -  ~` (e.g. `- [i] note`, `- [?] open question`, `- [-] deleted`,
   `- [~] deprecated`): render the box **containing that character** (not a
   checked/empty box) and make it **not clickable** (read-only glyph).
-- [ ] **Click rule (decided):** only `i ? - ~` are non-clickable glyphs.
+- [x] **Click rule (decided):** only `i ? - ~` are non-clickable glyphs.
   The GFM-standard ` ` / `x` / `X` stay a **clickable** checkbox toggling
   checked/unchecked. **Any other** single character defaults to a *plain*
   (empty) box that still toggles — we do not invent a new "is that your
   marker?" path for unrecognized characters.
-- [ ] **Model change:** `md.rs` `Block::ListItem { task: Option<bool> }` and
+- [x] **Model change:** `md.rs` `Block::ListItem { task: Option<bool> }` and
   `splice.rs` `tasks: Vec<bool>` (and the `[x]`/`[ ]` emit at
   `serialize_block:361-378`) must carry the *actual* marker text, not just a
   bool, so `[i]`/`[?]`/`[-]`/`[~]` round-trip verbatim.
-- [ ] New unit tests in `splice.rs`: round-trip each of `[ ] [x] [i] [?] [-]
+- [x] New unit tests in `splice.rs`: round-trip each of `[ ] [x] [i] [?] [-]
   [~]`; toggling a normal box; a special marker never toggles.
 
 ### B2 — All lines editable (close the read-only gap)
 
-- [ ] Every top-level line/block in the Formatted view is editable
+- [x] Every top-level line/block in the Formatted view is editable
   (headings, paragraphs, code, **loose list items**, **nested list items**,
   blockquotes, table rows) — no more "falls back read-only" path for content
   the user can see and expect to edit.
-- [ ] Where a block is a *container* (loose list, blockquote, table), decide
+- [x] Where a block is a *container* (loose list, blockquote, table), decide
   the editable unit: **per item/row** (recommended, matches the new
   double-click model below) vs. whole-container. Record the decision in the
-  item when done.
+  item when done. Decision: **per item/row** — a loose/nested list yields one
+  sub-unit per list item, a blockquote one per non-blank quoted line, a table
+  one per row (see `splice.rs` `sub_units_*` helpers).
 
 ---
 
