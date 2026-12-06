@@ -75,6 +75,14 @@ impl Db {
         };
         if !is_memory {
             conn.pragma_update(None, "journal_mode", "WAL")?;
+            // A read-only invocation (e.g. `kb search`) never pays the WAL
+            // writer-lock cost for migration — it probes via
+            // `migrate::needs_migration` first (see `Db::migrate`). Belt-and-
+            // suspenders: any *real* writer-writer collision (the one-time
+            // post-upgrade migration, a concurrent `kb add`/`refresh`) now
+            // *waits* up to 5 s for the lock instead of hard-erroring with
+            // `database is locked` (the 6-concurrent-`kb search` regression).
+            conn.pragma_update(None, "busy_timeout", "5000")?;
         }
         Ok(Db {
             conn,
@@ -111,6 +119,7 @@ impl Db {
         let _ = std::fs::remove_file(&path);
         let conn = Connection::open(&path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", "5000")?;
         Ok(Db {
             conn,
             owned_temp_db: Some(path),
