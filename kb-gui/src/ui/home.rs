@@ -1,0 +1,183 @@
+//! Home (PLAN-GUI §6.13): the launch screen when a path is *not* the
+//! launch target and at least one root exists.
+//!
+//! Layout: a centred `kb` heading, a search field that live-fires as you
+//! type (results shown inline below the field; a single hit auto-opens —
+//! see `App::fold_event`'s `Evt::SearchResults` rule), and a tight row of
+//! action buttons (Open existing page, Create new, Open Markdown file).
+//!
+//! The `in-flight` + `q_match` machinery lives in `app.rs`
+//! (`home_search_in_flight` + `tick_home_search`); this module is pure
+//! paint + intent routing.
+
+use eframe::egui;
+
+use crate::app::App;
+
+/// Paint the Home screen.
+pub fn paint(ui: &mut egui::Ui, app: &mut App) {
+    // Snapshot everything we render from up front (all immutable reads), so
+    // the mutable calls below (`state_mut`, `open_page`) don't fight a still
+    // -live borrow.
+    let query = app.state().search.query.clone();
+    let searching = app.home_search_in_flight().is_some();
+    let rows: Vec<crate::state::SearchHit> = app.state().search.rows.clone();
+    let has_results = !rows.is_empty();
+
+    // --- Header block (title + search field + action row) ---------------
+    // Vertically centre it while there are no results yet (the "launch
+    // screen" look). Once results exist we top-align so the list has room
+    // to scroll. `est` is a rough height of the block below.
+    if !has_results {
+        let est = 140.0; // heading + field + action row + gaps
+        let avail = ui.available_height();
+        if avail - est > 0.0 {
+            ui.add_space((avail - est) / 2.0);
+        }
+    }
+
+    ui.vertical_centered(|ui| {
+        ui.heading("kb");
+        ui.add_space(10.0);
+
+        // The search field. Bound to the shared query; `tick_home_search`
+        // (run every frame from `App::ui`) turns the current text into a
+        // live `Cmd::Search`. A single-row result auto-opens in the fold.
+        let width = ui.available_width().min(560.0);
+        let mut local = query.clone();
+        let resp = ui.add_sized(
+            egui::vec2(width, 40.0),
+            egui::TextEdit::singleline(&mut local)
+                .hint_text("type a query, page title, tag, or uuid…")
+                .desired_width(width),
+        );
+        // Canonical egui pattern: a focused single-line field surrenders
+        // focus on Enter-*press*, so detect the run on `lost_focus` + the
+        // Enter press. An explicit Enter opens the top hit if one is ready.
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            app.state_mut().search.query = local;
+            if let Some(abs) = app.state().search.rows.first().map(|h| h.abs_path.clone()) {
+                app.open_page(&abs);
+            }
+            return;
+        }
+        // Live-update the shared query so `tick_home_search` and the Cmd+K
+        // overlay both see the current text.
+        app.state_mut().search.query = local;
+
+        // Action row — tight spacing. `ui.horizontal_centered` left-aligns a
+        // multi-widget group AND reserves the full remaining panel height,
+        // which strands the buttons bottom-left and pushes the list down; so
+        // we use a measure-and-place centered row (same pattern as
+        // `welcome::centered_row`) that centers the *group* as a unit and
+        // claims only the row's own height.
+        ui.add_space(8.0);
+        let (b1, b2, b3) = centered_row3(
+            ui,
+            || egui::Button::new("Open existing page…"),
+            || egui::Button::new("Create new page…"),
+            || egui::Button::new("Open Markdown file…"),
+        );
+        if b1.clicked() {
+            let abs = app.state().pages.first().map(|p| p.abs_path.clone());
+            if let Some(abs) = abs {
+                app.open_page(&abs);
+            }
+        }
+        if b2.clicked() {
+            app.open_create_note();
+        }
+        if b3.clicked() {
+            crate::ui::welcome::picker_open_file(app);
+        }
+    });
+
+    // --- Results / placeholders -----------------------------------------
+    ui.add_space(14.0);
+    if has_results {
+        if rows.len() == 1 {
+            ui.weak("1 match");
+        } else {
+            ui.weak(format!("{} matches", rows.len()));
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for hit in &rows {
+                    let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
+                    let resp = ui
+                        .selectable_label(false, format!("▤ {title}"))
+                        .on_hover_text(&hit.rel_path);
+                    if resp.clicked() {
+                        app.open_page(&hit.abs_path);
+                        return;
+                    }
+                    ui.weak(hit.rel_path.clone());
+                    ui.add_space(3.0);
+                }
+            });
+    } else if searching {
+        ui.weak("Searching…");
+    } else if !query.trim().is_empty() {
+        ui.weak("No matching pages");
+    }
+}
+
+/// Lay out a three-item row (left-to-right) with the *group* centered
+/// horizontally in the surrounding container, at natural height.
+///
+/// Generalizes `welcome::centered_row` (two-item) to three. egui has no
+/// "center a *group* of widgets along the main axis" helper — a scope's
+/// children always start from the container's left edge (which is why
+/// single-widget lines center but a visible `ui.horizontal` scope does not)
+/// and `ui.horizontal_centered` additionally reserves the full remaining
+/// height — so we measure each item's size in an invisible probe scope and
+/// `ui.place` the real widgets into hand-computed, centered rects. The row's
+/// slot is claimed in the parent so the cursor advances past exactly the
+/// row height — no leftover space reserved.
+fn centered_row3<W: egui::Widget>(
+    ui: &mut egui::Ui,
+    make_first: impl Fn() -> W,
+    make_second: impl Fn() -> W,
+    make_third: impl Fn() -> W,
+) -> (egui::Response, egui::Response, egui::Response) {
+    let (s1, s2, s3) = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .layout(egui::Layout::top_down(egui::Align::Min))
+                .invisible(),
+            |probe| {
+                let r1 = probe.add(make_first()).rect;
+                let r2 = probe.add(make_second()).rect;
+                let r3 = probe.add(make_third()).rect;
+                (r1.size(), r2.size(), r3.size())
+            },
+        )
+        .inner;
+    let gap = ui.spacing().item_spacing.x;
+    let row_w = s1.x + gap + s2.x + gap + s3.x;
+    let slot_left = ui.cursor().left() + (ui.available_width() - row_w).max(0.0) / 2.0;
+    let slot_top = ui.cursor().top();
+    let slot_h = s1.y.max(s2.y).max(s3.y);
+    // Claim the row's bounding box in the parent so the cursor advances
+    // past exactly the row height — no leftover space reserved.
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+        egui::pos2(ui.cursor().left(), slot_top),
+        egui::vec2(ui.available_width(), slot_h),
+    ));
+    // Left-anchor each item so the group stays contiguous; center each item
+    // vertically around the slot mid-line so taller/shorter items align.
+    let cy = slot_top + slot_h / 2.0;
+    let rect1 = egui::Rect::from_min_size(egui::pos2(slot_left, cy - s1.y / 2.0), s1);
+    let rect2 = egui::Rect::from_min_size(egui::pos2(slot_left + s1.x + gap, cy - s2.y / 2.0), s2);
+    let rect3 = egui::Rect::from_min_size(
+        egui::pos2(slot_left + s1.x + gap + s2.x + gap, cy - s3.y / 2.0),
+        s3,
+    );
+    (
+        ui.place(rect1, make_first()),
+        ui.place(rect2, make_second()),
+        ui.place(rect3, make_third()),
+    )
+}

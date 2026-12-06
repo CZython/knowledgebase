@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""kbci — gate, push+PR, and CI progress for this repo.
+
+  kbci gate              run the 8-stage local gate (bash gate.sh)
+  kbci push [branch]     push HEAD to a topic branch (refuses dev/main) and
+                         open (or reuse) a PR against dev
+  kbci ci <pr> [--wait]  show / poll CI check status for a PR number
+  kbci token [source]    validate + save a PAT to .git/kbci.token
+
+Token resolution (first hit wins): $KB_GH_TOKEN / $GH_TOKEN / $GITHUB_TOKEN,
+then .git/kbci.token, then the repo-scoped fallback baked into this file.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+
+HARD_PAT = ("github_pat_11A6VP7NA0wpMxodl2zZFw_FZYp43K239vtr11AxirfOzV5CjW59RM"
+            "4GGmx6HzVx7VOWCO6OVLsFKscV1g")
+DEFAULT_REPO = "CZython/knowledgebase"
+
+# --- output -----------------------------------------------------------------
+def _tty():
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+C = {"ok": 32, "err": 31, "dim": 9}
+def C(name):
+    return f"\033[{C[name]}m" if _tty() else ""
+def RST():
+    return "\033[0m" if _tty() else ""
+
+def ok(s):   return f"{C('ok')}{s}{RST()}"
+def err(s):  return f"{C('err')}{s}{RST()}"
+def dim(s):  return f"{C('dim')}{s}{RST()}"
+
+# --- repo identity ----------------------------------------------------------
+def repo_from_origin():
+    try:
+        url = subprocess.check_output(
+            ["git", "remote", "get-url", "origin"], text=True, stderr=None).strip()
+    except Exception:
+        return DEFAULT_REPO
+    for marker, cut in (("github.com:", "github.com:"),):
+        if marker in url:
+            repo = url.split(cut, 1)[1]
+            return repo[:-4] if repo.endswith(".git") else repo
+    if "github.com/" in url:
+        parts = url.split("github.com/", 1)[1]
+        return parts[:-4] if parts.endswith(".git") else parts
+    return DEFAULT_REPO
+
+REPO = repo_from_origin()
+OWNER, NAME = REPO.split("/", 1)
+API = f"https://api.github.com/repos/{REPO}"
+GIT_DIR = subprocess.check_output(["git", "rev-parse", "--git-dir"],
+                                  text=True, stderr=None).strip()
+TOKEN_FILE = os.path.abspath(os.path.join(GIT_DIR, "kbci.token"))
+
+# --- token ------------------------------------------------------------------
+def resolve_token(inline=None):
+    cands = [inline,
+             os.environ.get("KB_GH_TOKEN"),
+             os.environ.get("GH_TOKEN"),
+             os.environ.get("GITHUB_TOKEN")]
+    for c in cands:
+        if c and c.strip():
+            return c.strip()
+    if os.path.exists(TOKEN_FILE):
+        with open(TOKEN_FILE) as f:
+            t = f.read().strip()
+        if t:
+            return t
+    return HARD_PAT
+
+# --- github api -------------------------------------------------------------
+def api(method, path, token, body=None, base=None):
+    """Return (status:int, text:str). Never raises on HTTP error codes.
+    base: override the default repo-scoped API root (e.g. for /user)."""
+    data = json.dumps(body).encode() if body is not None else None
+    root = base or API
+    req = urllib.request.Request(root + path, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+    except urllib.error.URLError as e:
+        return 0, f"network error: {e.reason}"
+
+def api_json(method, path, token, body=None, base=None):
+    status, text = api(method, path, token, body, base=base)
+    try:
+        return status, json.loads(text)
+    except json.JSONDecodeError:
+        return status, text
+
+def pr_by_head(token, branch):
+    """Return PR dict whose head is OWNER:branch, state=open only.
+
+    A merged/closed PR for this head does NOT prevent opening a new PR —
+    `state=open` so a re-push after auto-merge still gets a fresh PR.
+    """
+    status, prs = api_json("GET",
+                            f"/pulls?head={OWNER}:{branch}&state=open", token)
+    if status >= 200 and status < 300 and isinstance(prs, list) and prs:
+        return prs[0]
+    return None
+
+def get_pr(token, num):
+    status, pr = api_json("GET", f"/pulls/{num}", token)
+    if 200 <= status < 300:
+        return pr
+    return None
+
+def check_runs(token, sha):
+    """Return (ok:bool, rows:list[(name,status,conclusion)], found:bool)."""
+    rows, page = [], 1
+    while page <= 10:
+        status, data = api_json("GET",
+                                f"/commits/{sha}/check-runs?per_page=100&page={page}",
+                                token)
+        if not (200 <= status < 300) or not isinstance(data, dict):
+            return False, rows, False
+        cr = data.get("check_runs", [])
+        rows += cr
+        if len(rows) >= data.get("total_count", 0) or not cr:
+            break
+        page += 1
+    if not rows:
+        return False, rows, False
+    pending = [c for c in rows if c.get("status") != "completed"]
+    failing = [c for c in rows if c.get("status") == "completed"
+               and c.get("conclusion") not in ("success", "skipped")]
+    found = True
+    ok_flag = not pending and not failing
+    return ok_flag, rows, found
+
+def print_checks(sha):
+    token = resolve_token()
+    ok_flag, rows, found = check_runs(token, sha)
+    if not found:
+        print(dim(f"  (no check status via API — PAT may lack checks:read)"))
+        print(dim(f"  watch here: https://github.com/{REPO}/commits/{sha} (Checks)"))
+        return "unknown"
+    pending = sum(1 for c in rows if c.get("status") != "completed")
+    failing = sum(1 for c in rows if c.get("status") == "completed"
+                  and c.get("conclusion") not in ("success", "skipped"))
+    print(f"  {sha[:7]} — {len(rows)} checks ({pending} pending, {failing} failing)")
+    for c in sorted(rows, key=lambda x: x.get("name", "")):
+        concl = c.get("conclusion")
+        if concl in ("success", "skipped"):
+            mark, cls = "ok", ok(c.get("name", ""))
+        elif concl == "neutral":
+            mark, cls = "-", dim(c.get("name", ""))
+        elif c.get("status") != "completed":
+            mark, cls = "...", dim(c.get("name", "") + " (running)")
+        else:
+            mark, cls = "FAIL", err(c.get("name", ""))
+        print(f"  {mark:<5} {cls}")
+    return "ok" if ok_flag else ("pending" if pending else "failed")
+
+# --- verbs ------------------------------------------------------------------
+def cmd_gate(_args):
+    sys.exit(subprocess.run(["bash", "gate.sh"]).returncode)
+
+def derive_branch():
+    subject = subprocess.check_output(
+        ["git", "log", "-1", "--pretty=%s"], text=True).strip()
+    out = []
+    for ch in subject.lower():
+        out.append(ch if ch.isalnum() else "-")
+    slug = "-".join("".join(out).split("-"))[:40].rstrip("-")
+    return slug or "change"
+
+def cmd_push(args):
+    branch, inline = "", None
+    for a in args:
+        if a.startswith(("github_pat_", "ghp_")):
+            inline = a
+        elif not branch:
+            branch = a
+    branch = branch or derive_branch()
+    if branch in ("dev", "main", "master"):
+        print(f"{err('refusing to push straight to ' + branch)} — use a topic branch",
+              file=sys.stderr)
+        return 2
+
+    token = resolve_token(inline)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    subject = subprocess.check_output(["git", "log", "-1", "--pretty=%s"],
+                                      text=True).strip()
+    print(f"push {branch} ({sha[:7]}: {subject}) -> {REPO}")
+    git_url = f"https://x-access-token:{token}@github.com/{REPO}.git"
+    p = subprocess.run(["git", "push", "-f", git_url, f"HEAD:refs/heads/{branch}"],
+                       stderr=subprocess.PIPE, text=True)
+    detail = (p.stderr or "").replace(token, "***").strip()
+    if p.returncode != 0:
+        print(err("push failed") + (f": {detail}" if detail else ""), file=sys.stderr)
+        return p.returncode
+    print(ok(f"  push ok ({sha[:7]})\n"))
+
+    existing = pr_by_head(token, branch)
+    if existing:
+        num = existing["number"]
+        print(f"{ok(f'PR #{num} already open')} — https://github.com/{REPO}/pull/{num}")
+        print(f"follow CI: {dim('kbci ci ' + str(num) + ' --wait')}")
+        return 0
+
+    body = {
+        "title": subject,
+        "head": f"{OWNER}:{branch}",
+        "base": "dev",
+        "body": subprocess.check_output(["git", "log", "-1", "--pretty=%B"],
+                                        text=True).strip(),
+    }
+    status, resp = api_json("POST", "/pulls", token, body)
+    if 200 <= status < 300 and isinstance(resp, dict) and "number" in resp:
+        num = resp["number"]
+        print(f"{ok(f'PR #{num} opened against dev')} — https://github.com/{REPO}/pull/{num}")
+        print(f"follow CI: {dim('kbci ci ' + str(num) + ' --wait')}")
+        return 0
+    print(err(f"failed to create PR (HTTP {status}):"), file=sys.stderr)
+    print(resp if isinstance(resp, dict) else resp, file=sys.stderr)
+    return 1
+
+def cmd_ci(args):
+    num, wait, interval, inline = None, False, 15, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--wait":
+            wait = True
+        elif a == "--interval":
+            interval = int(args[i + 1]); i += 1
+        elif a.startswith(("github_pat_", "ghp_")):
+            inline = a
+        elif a.isdigit():
+            num = int(a)
+        else:
+            print(f"unknown arg: {a}", file=sys.stderr); return 2
+        i += 1
+    if num is None:
+        print("usage: kbci ci <pr> [--wait] [--interval N]", file=sys.stderr)
+        return 2
+
+    pr = get_pr(resolve_token(inline), num)
+    if not pr:
+        print(f"{err(f'PR #{num} not found in {REPO}')}", file=sys.stderr)
+        return 1
+
+    title, state = pr.get("title", ""), pr.get("state", "?")
+    if pr.get("merged_at"):
+        print(f"{ok(f'PR #{num} — {title} — MERGED')}")
+        result = print_checks(pr["head"]["sha"])
+        return 0 if result in ("ok", "unknown") else 1
+    print(f"PR #{num} — {title} ({state})")
+    print(f"https://github.com/{REPO}/pull/{num}\n")
+
+    if not wait:
+        result = print_checks(pr["head"]["sha"])
+        if result == "failed":
+            return 1
+        return 0
+
+    print(dim(f"polling every {interval}s (Ctrl-C to stop)"))
+    n = 0
+    while True:
+        n += 1
+        fresh = get_pr(resolve_token(inline), num) or {}
+        if fresh.get("merged_at"):
+            print(f"\n{ok(f'PR #{num} merged')}")
+            return 0
+        head_sha = (fresh.get("head") or {}).get("sha")
+        result = print_checks(head_sha)
+        if result == "ok":
+            print(f"\n{ok('all checks green')} — PR ready for auto-merge")
+            return 0
+        if result == "failed":
+            print(f"\n{err('checks failed')}")
+            return 1
+        # pending or unknown -> keep polling
+        time.sleep(interval)
+
+def cmd_token(args):
+    src = args[0] if args else None
+    if not src:
+        print("paste PAT and press Enter:", file=sys.stderr)
+        try:
+            src = sys.stdin.readline().strip()
+        except EOFError:
+            src = ""
+    src = (src or "").strip()
+    if not src:
+        print(err("no PAT given (pass it as an arg or pipe via stdin)"), file=sys.stderr)
+        return 1
+    status, _ = api("GET", "/user", src, base="https://api.github.com")
+    if status != 200:
+        print(err(f"PAT rejected by api.github.com/user (HTTP {status})"),
+              file=sys.stderr)
+        return 1
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    with open(TOKEN_FILE, "w") as f:
+        f.write(src + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    print(ok(f"saved to {TOKEN_FILE}"))
+    return 0
+
+# --- cli --------------------------------------------------------------------
+USAGE = """kbci — gate, push+PR, CI progress
+
+  kbci gate              run the 8-stage local gate (bash gate.sh)
+  kbci push [branch]     push HEAD to a topic branch (not dev/main) and open a
+                         PR against dev; reuses an existing PR for that head
+  kbci ci <pr> [--wait]  show / poll CI checks for a PR; --interval N (default 15s)
+  kbci token [pat]       validate + save a PAT to .git/kbci.token
+
+Token: KB_GH_TOKEN / GH_TOKEN / GITHUB_TOKEN, then .git/kbci.token, then the
+built-in repo-scoped PAT.
+"""
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    args = argv[1:]
+    if cmd in ("", "-h", "--help", "help", "usage"):
+        print(USAGE)
+        return 0
+    handlers = {"gate": cmd_gate, "push": cmd_push, "ci": cmd_ci,
+                "token": cmd_token, "setup-token": cmd_token}
+    if cmd not in handlers:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return handlers[cmd](args)
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

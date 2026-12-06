@@ -46,7 +46,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Stage 4 — test
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          # All-on corner for the completion tree: `completions` is NOT in
+          # kb-hardened's defaults (defaults = mcp-writes, mcp-hidden), so
+          # workspace-default tests would never compile `completion_tree()`
+          # or the `#[cfg(feature = "mcp")]` branch of the pruning test.
+          cargo test -p kb-hardened --features mcp,mcp-writes,mcp-hidden,completions completion_tests
 
       - name: Stage 7 — dep tree check (hardened is TUI-free)
         run: |
@@ -136,3 +142,107 @@ jobs:
       # runs the `cargo test` drift-check suite. Mirrors gate.sh stage 5.
       - name: Run verify.sh (15 proofs + drift-check tests)
         run: ./verify.sh
+
+  # ---------------------------------------------------------------------------
+  # rebase-check (RELOCATED here from auto-merge-dev.yml)
+  #
+  # WHY IN ci.yml AND NOT auto-merge-dev.yml:
+  #   This is a REQUIRED context on `dev` (see scripts/setup-branch-protection.sh).
+  #   Originally it lived in auto-merge-dev.yml, which fires on `pull_request_target`.
+  #   A runner `startup_failure` there meant the required context never got a
+  #   verdict on this head and the PR was hard-blocked with no self-service
+  #   recovery (the PAT lacks `actions:write`, so dispatch / rerun are out; only
+  #   "push again to the head" re-triggers it).
+  #
+  #   ci.yml fires on BOTH `pull_request` (every PR push/sync) AND `push: dev`
+  #   (every commit that lands on dev). So a failed/missing rebase-check here
+  #   self-heals on the NEXT push to head OR the next commit that lands on dev —
+  #   no need to poke the PAT through the Actions API.
+  #
+  # WHAT IT CHECKS (and only that): a CLEAN REBASE on this head.
+  #   The "3 CI jobs green" half of the old rebase-check is now carried by the
+  #   three real CI jobs themselves (they are also required on dev), so we don't
+  #   double-gate: rebase-check is green iff the rebase is clean, independent of
+  #   whether the three CI jobs finished green yet. The auto-merge `merge` job
+  #   waits for all four required contexts before it attempts the merge.
+  #
+  # TRIGGER GUARD:
+  #   Runs when (a) the event is a PR whose base is `dev`, OR
+  #             (b) it's a direct push to `dev` (nothing to gate — pass).
+  #   Skipped (i.e. a NOT-COUNTED "skipped" check) on PRs to `main` or direct
+  #   pushes to `main` — `rebase-check` is not a required context on `main`.
+  #   Skipped required checks DO block a merge: a PR to dev whose 3 CI haven't
+  #   yet run will show rebase-check as skipped → blocked until they land. That
+  #   matches the pre-refactor "45-min wait" behavior.
+  # ---------------------------------------------------------------------------
+  rebase-check:
+    if: >
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'dev')
+      || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Rebase-check (rebaseable + not dirty) on this head
+        env:
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/$REPO"
+          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+
+          if [[ -z "$PR_NUM" ]]; then
+            # Push to dev (no PR): the branch IS the base — the rebase is
+            # trivially clean. Nothing to gate against; pass. This keeps the
+            # required context green on dev HEAD so a subsequent PR-to-dev
+            # isn't blocked by a stale red.
+            echo "direct push to dev — no PR to gate against; rebase-check passes."
+            exit 0
+          fi
+
+          # GitHub computes `mergeable_state` LAZILY after a push — for the
+          # first seconds it can be `null` (computing). A single-shot read in
+          # that window could see `rebaseable: true` + `mergeable_state: null`
+          # and pass a PR that actually has a conflict. So: bounded poll —
+          # exit the moment the verdict is DEFINITIVE (clean, dirty, or
+          # merged); keep polling only while the mergeability is still
+          # computing. ~9 min fits inside timeout-minutes: 10.
+          deadline=$(( $(date +%s) + 9 * 60 ))
+          while :; do
+            if (( $(date +%s) > deadline )); then
+              echo "::error::9 min elapsed and mergeability is still computing on PR #$PR_NUM."
+              echo "::error::push again to head (or land a commit on dev) to re-run this gate."
+              exit 1
+            fi
+
+            pr=$(curl -fsS "${auth[@]}" "$API/pulls/$PR_NUM")
+            merged=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["merged"])' "$pr")
+            if [[ "$merged" == "True" ]]; then
+              echo "PR #$PR_NUM already merged — passing."
+              exit 0
+            fi
+
+            rebaseable=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["rebaseable"])' "$pr")
+            mstate=$(python3 -c 'import json,sys;v=json.loads(sys.argv[1]).get("mergeable_state");print("none" if v is None else v)' "$pr")
+
+            # PASS / FAIL / PENDING — a single python line classifies the verdict
+            # (PENDING = mergeability not computed yet → keep polling).
+            verdict=$(REBASEABLE="$rebaseable" MSTATE="$mstate" python3 -c 'import os,sys;rb=os.environ["REBASEABLE"]=="True";ms=os.environ["MSTATE"];print("FAIL" if (not rb or ms=="dirty") else ("PASS" if ms!="none" else "PENDING"))')
+
+            case "$verdict" in
+              PASS)
+                echo "rebase is clean (rebaseable=$rebaseable mergeable_state=$mstate) — rebase-check passes. (CI green is gated by the 3 CI jobs separately.)"
+                exit 0
+                ;;
+              FAIL)
+                echo "::error::rebase is not clean (rebaseable=$rebaseable mergeable_state=$mstate)."
+                echo "::error::resolve the conflict and push again — this required check stays red until then."
+                exit 1
+                ;;
+              PENDING)
+                echo "mergeability still computing (rebaseable=$rebaseable mergeable_state=$mstate) — sleeping 15s"
+                sleep 15
+                ;;
+            esac
+          done

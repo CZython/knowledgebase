@@ -51,12 +51,45 @@ use kb_db::Db;
 // D2: the gate-phrase column name now comes from one owner (kb-db), not a
 // hand-typed literal at each query site.
 use kb_db::migrate::COL_SEARCH_REQUIRED_PHRASE as GATE_COL;
+// Same pattern for the T2 opt-out column (MCP.md invariant 1): one owner
+// (kb-db), alias used in the read-verb SQL.
+use kb_db::migrate::COL_MCP_HIDDEN as HIDDEN_COL;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod cli;
 use crate::cli::*;
 
+/// `kb mcp` — the MCP server surface (MCP.md). Presence and scope are
+/// **compile-time only** (open decision #2, resolved 2026-11-27: there is
+/// no runtime flag that turns the surface on or off after the fact):
+///
+/// - In `kb-hardened` the `mcp-writes` (hence `mcp`) feature is **on by
+///   default** (`default = ["mcp-writes"]`) — the hardened build *is* the
+///   agent-facing build, so it ships the full read + write surface.
+///   Compiling with `--no-default-features` strips it out entirely: the
+///   `mod mcp` below is `#[cfg]`-compiled out and `serde_json` never
+///   links.
+/// - In `kb-user` the feature does not exist at all (locked requirement
+///   #3: compile-time absent, not hidden) — the `kb` binary has no `mcp`
+///   subcommand.
+///
+/// **Hiddenness is a separate, orthogonal feature** (`mcp-hidden`): it only
+/// flips the `hide` attribute used by clap for `--help` rendering and
+/// `clap_complete`'s script. With `mcp-hidden` OFF the surface is compiled
+/// in just as fully and `kb mcp serve` still works — it merely shows up in
+/// `--help`. There is never a runtime toggle: presence is `mcp`, visibility
+/// is `mcp-hidden`, both decided at build time.
+///
+/// `MCP_HIDDEN` is the single compile-time bool the `Cmd::Mcp` variant's
+/// `hide` attribute reads, so a feature flip is the only way to change it.
+// Only used by the `Cmd::Mcp` variant's `hide` attribute, which is
+// itself gated on `feature = "mcp"` — so the const shares that gate
+// to avoid a dead_code warning in `--no-default-features` builds.
+#[cfg(feature = "mcp")]
+const MCP_HIDDEN: bool = cfg!(feature = "mcp-hidden");
+#[cfg(feature = "mcp")]
+mod mcp;
 
 pub(crate) const EXIT_OK: i32 = 0;
 pub(crate) const EXIT_ERR: i32 = 1;
@@ -372,15 +405,20 @@ pub(crate) enum Cmd {
         limit: Option<usize>,
     },
 
-    /// Section-first full-text search: the content FTS runs over the
-    /// `sections` index (a page's preamble + its headings); the
-    /// `type:` / `language:` / `tag:` / `Null` / gate-phrase filters run
-    /// over `pages` and restrict *which pages' sections* are searchable.
-    /// A single match returns the section's own-body (or `full_body`
-    /// under `--full`); an ambiguous set returns a narrowing candidate
-    /// list; `--force` takes the top-1. `--json` emits the full-record
-    /// envelope a consuming GUI/agent can filter. (Quick lookup —
-    /// `kb search` is the page-level surface.)
+    /// Two-stage page→section quick lookup (`kb search` is the page-level
+    /// surface; this one adds section-level narrowing). Stage 1 runs the
+    /// full `kb search` query (including all `type:` / `language:` /
+    /// `tag:` / `Null` / gate-phrase filters) over the `pages` FTS index
+    /// and returns a ranked set of *pages*. Stage 2 then — for each page —
+    /// strips the page's own identity words (id / title / gate tokens)
+    /// from the query's residual content terms and matches the remainder
+    /// against `sections.title` **only** (no body FTS, no score): a hit
+    /// selects that section, and a miss (or an empty residual) falls back
+    /// to the page's first heading (or its preamble `*`). A single
+    /// candidate returns the section's `own_body` verbatim (or `full_body`
+    /// under `--full`); N>1 returns a deterministic narrowing candidate
+    /// list; `--force` takes the first. `--json` emits a full-record
+    /// envelope a GUI/agent can filter.
     #[command(alias = "qs")]
     QuickSearch {
         /// One or more search terms, **all flags first** (`--db`, `--json`,
@@ -394,14 +432,14 @@ pub(crate) enum Cmd {
         /// / hint) instead of the human shapes.
         #[arg(long)]
         json: bool,
-        /// Always take the top-1 (skip the ambiguity check).
+        /// Always take the first candidate (skip the ambiguity check).
         #[arg(long)]
         force: bool,
         /// Return `full_body` (incl. subsections) instead of `own_body`.
         #[arg(long)]
         full: bool,
-        /// Cap the SQL `LIMIT` (default 20); a consuming consumer can cap
-        /// further.
+        /// Cap the SQL `LIMIT` on **stage 1**'s page result (default 20);
+        /// a consuming consumer can cap further.
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -547,6 +585,33 @@ pub(crate) enum Cmd {
         #[arg(long)]
         list_palettes: bool,
     },
+    /// `kb mcp serve` — the stdio JSON-RPC MCP server (MCP.md).
+    ///
+    /// **Presence is compile-gated** (locked requirement #3): the whole
+    /// variant is `#[cfg(feature = "mcp")]`-compiled out. The feature does
+    /// not exist in `kb-user/Cargo.toml`, so `kb-user` (the `kb` binary)
+    /// has no `mcp` subcommand at all, and a hardened build compiled with
+    /// `--no-default-features` reports `kb-hardened mcp` as an
+    /// `unrecognized subcommand` (clap exit 2), mirroring the `tui` /
+    /// `edit` gates above.
+    ///
+    /// **Hiddenness is a SEPARATE feature** (`mcp-hidden`): it only flips
+    /// `hide` off/on for `--help` + `clap_complete` rendering. With
+    /// `mcp-hidden` off, `kb mcp` is visible in the help but the command
+    /// still works (and with it on, it still works — the flag is cosmetic).
+    /// There is never a runtime toggle: presence and visibility are both
+    /// decided at build time, independently.
+    ///
+    /// `serve` is the only form: a local, single-process stdio server. The
+    /// DB path comes from the global `--db` flag (or `KB_DB`, or the
+    /// default data dir) — there is no per-call `db` arg on the wire.
+    #[cfg(feature = "mcp")]
+    #[command(hide = crate::MCP_HIDDEN)]
+    Mcp {
+        #[command(subcommand)]
+        op: McpOp,
+    },
+
     /// Generate a shell completion script for <shell> (`bash` | `zsh`).
     ///
     /// Self-contained: `kb complete <shell>` prints a completion script for
@@ -660,6 +725,24 @@ pub(crate) enum SectionOp {
     },
 }
 
+/// The `mcp` subcommand's operations. `serve` is the only one: a local,
+/// single-process stdio JSON-RPC server (MCP.md "Why MCP, why stdio").
+/// There is deliberately *no* `list-tools` / `dump` here — the tool list is
+/// exposed over the wire via `tools/list`, not as a CLI verb (locked
+/// requirement: the MCP surface is the agent's, not a second CLI namespace).
+///
+/// The DB path is the global `--db` value (`Option<&Path>` from
+/// `cli.db`), else `KB_DB`, else the default data dir — resolved in
+/// `mcp::serve` (not here), so the subcommand takes no positional args and
+/// stays hidden in `--help`.
+#[cfg(feature = "mcp")]
+#[derive(Subcommand)]
+pub(crate) enum McpOp {
+    /// Read JSON-RPC 2.0 frames from stdin and write responses to stdout.
+    /// Every log goes to stderr (stdout is sacred to the protocol).
+    Serve,
+}
+
 pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Bare-string dispatch (PLAN §11). When exactly one non-flag argument is
@@ -695,6 +778,14 @@ pub(crate) fn main() {
         "tui",
         "create",
         "verify",
+        // `mcp` is the hidden server surface (MCP.md). It exists only when
+        // the `mcp` feature is on (kb-hardened with the feature enabled);
+        // listing it here unconditionally mirrors the `tui`/`edit`
+        // treatment: in the build where the variant is `cfg`-compiled out,
+        // clap rejects the subcommand itself (`unrecognized subcommand`,
+        // exit 2) rather than the bare-token shortcut falling through to a
+        // stray "0 results" search.
+        "mcp",
         // `complete` is only present when the `completions` feature is on
         // (ON by default in `kb-user`; OFF in `kb-hardened`). Listing it
         // unconditionally mirrors the `tui`/`edit` entries: in the hardened
@@ -899,6 +990,13 @@ pub(crate) fn run(cli: &Cli) -> i32 {
         #[allow(unused_variables)]
         #[cfg(feature = "completions")]
         Cmd::Complete { shell, file } => cmd_complete(shell, file.as_deref()),
+        // `kb mcp serve` (MCP.md) — the stdio JSON-RPC server. The `mcp`
+        // feature compiles this arm (and the whole `mcp` module) out of
+        // `kb-user` entirely. Hiddenness is a SEPARATE cosmetic concern —
+        // the `mcp-hidden` feature flips `hide`, so the command works
+        // regardless; it only changes whether `--help` lists it.
+        #[cfg(feature = "mcp")]
+        Cmd::Mcp { .. } => mcp::serve(cli.db.as_deref()),
         Cmd::Cron { json } => {
             let bin = std::env::current_exe()
                 .map(|p| p.display().to_string())
@@ -994,6 +1092,44 @@ pub(crate) fn cli_command() -> clap::Command {
     cmd
 }
 
+/// Build the command tree handed to `clap_complete`: the *same*
+/// `cli_command()` that parses the CLI at runtime, with **top-level
+/// `hide`d subcommands pruned**.
+///
+/// `clap_complete` 4.x walks `get_subcommands()` with **no** `hide`
+/// filter — unlike the `--help` renderer, it emits every subcommand
+/// regardless of `hide`. Requirement #4 (MCP.md) says the MCP surface
+/// must be absent from *both* `--help` **and** completions, so we
+/// mirror `--help` here.
+///
+/// `Command` has no public "remove subcommand" setter (only
+/// append-`subcommand()`), and `Command::args(impl IntoIterator)`
+/// likewise appends rather than replaces. Hence a fresh `Command`
+/// built from:
+///   * the base command's own args (so `--db` / `-V` / `--version`
+///     / `-h` survive in the top-level `opts=` line that
+///     `clap_complete` emits for the `*` branch), and
+///   * the visible subcommands only (each carries its own args).
+///
+/// The root *name* is irrelevant: the generators read `get_bin_name()`
+/// (set by `generate()` from the caller's `bin_name` arg) for the
+/// shell function name, and each subcommand's name for the case
+/// branches. A stable placeholder name is sufficient.
+#[cfg(feature = "completions")]
+fn completion_tree() -> clap::Command {
+    let base = cli_command();
+    let top_args: Vec<clap::Arg> = base.get_arguments().cloned().collect();
+    let visible_subs: Vec<clap::Command> = base
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .cloned()
+        .collect();
+    drop(base);
+    clap::Command::new("completion-root")
+        .args(top_args)
+        .subcommands(visible_subs)
+}
+
 /// Implement `kb complete bash|zsh` (the `completions` feature).
 /// Self-contained: no external `completion` package required — the
 /// script is generated from the *same* clap command instance that
@@ -1024,9 +1160,12 @@ fn cmd_complete(shell: &str, file: Option<&Path>) -> Result<i32, (String, i32)> 
         })
         .unwrap_or_else(|| "kb".to_string());
     let mut buf: Vec<u8> = Vec::new();
+    // Prune `hide`d subcommands so completions mirror `--help` (see
+    // `completion_tree` docs for the full rationale + req reference).
+    let mut pruned = completion_tree();
     generate(
         target,
-        &mut cli_command(),
+        &mut pruned,
         bin_name,
         &mut buf,
     );
@@ -2216,5 +2355,66 @@ mod links_tests {
         let links = vec![(5, 0), (5, 50)];
         let nearest = nearest_link_index(&links, 5, 48).unwrap();
         assert_eq!(nearest, 1, "same line, col 50 → closer than col 0");
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "completions")]
+mod completion_tests {
+    use super::*;
+
+    /// The completion tree is the base command tree with *exactly* the
+    /// top-level `hide`d subcommands removed: every visible subcommand
+    /// survives, every hidden one is dropped, and nothing new is added.
+    ///
+    /// This is the invariant that keeps completions in lockstep with
+    /// `--help` regardless of which features are enabled (MCP.md req #4).
+    #[test]
+    fn completion_tree_strips_exactly_the_hidden_subcommands() {
+        let base = cli_command();
+        let pruned = completion_tree();
+
+        let pruned_names: std::collections::BTreeSet<_> = pruned
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+
+        // Visible subs all survive; nothing new appears.
+        let visible: std::collections::BTreeSet<_> = base
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name().to_string())
+            .collect();
+
+        assert_eq!(
+            pruned_names, visible,
+            "completion tree must be exactly `cli_command` minus hidden subs: pruned={pruned_names:?}, visible={visible:?}"
+        );
+
+        // The top-level global `--db` survives into the completion tree (so
+        // the `*` branch's `opts=` line still offers it).
+        assert!(
+            pruned.get_arguments().any(|a| a.get_long() == Some("db")),
+            "top-level global --db must survive into the completion tree"
+        );
+
+        // Feature-aware mcp assertion (MCP.md req #4): whenever the `mcp`
+        // feature is on, `kb mcp` must be hidden from *both* `--help` (via
+        // `hide`) and completions (via this pruning) — and only when the
+        // `mcp-hidden` feature is also on. Absent the `mcp` feature there is
+        // no `mcp` subcommand at all and the set equality above still holds.
+        #[cfg(feature = "mcp")]
+        {
+            let in_base = base
+                .get_subcommands()
+                .any(|c| c.get_name() == "mcp");
+            let in_pruned = pruned_names.contains("mcp");
+            assert!(in_base, "with feature `mcp`, base command must expose `mcp`");
+            if cfg!(feature = "mcp-hidden") {
+                assert!(!in_pruned, "mcp-hidden ON ⇒ mcp pruned from completions");
+            } else {
+                assert!(in_pruned, "mcp-hidden OFF ⇒ mcp retained in completions");
+            }
+        }
     }
 }

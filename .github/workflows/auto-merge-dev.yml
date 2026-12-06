@@ -1,40 +1,57 @@
 # ---------------------------------------------------------------------------
-# auto-merge (dev)
+# auto-merge (dev) — the EXECUTOR only
 #
-# A PR targeting `dev` is rebase-merged automatically once:
-#   1. every required CI job is green   (build-and-test, linux-musl, verus-verify), AND
-#   2. the rebase itself is clean       (GitHub reports the PR rebaseable & not dirty).
+# Performs a rebase-merge of a PR to `dev` once the `ci` workflow has gone
+# green on that PR's head. All four required contexts on `dev` (build-and-test,
+# linux-musl, verus-verify, rebase-check) are jobs inside `ci.yml`, so
+# `ci.conclusion == success` is the exact precondition for the merge.
 #
-# If the rebase would fail (merge conflict / dirty head), the `rebase-check`
-# job reports RED. `rebase-check` is a *required* status check on `dev`
-# (see scripts/setup-branch-protection.sh), so the PR is blocked for everyone
-# — admin included — until the conflict is fixed and a green re-evaluation
-# lands. An auto-merge failure that is NOT a conflict still shows as a red
-# `merge` check for visibility, but only a blocked rebase is a hard block.
+# WHY workflow_run and NOT pull_request_target:
+#   GitHub restricts `pull_request_target` on public repos by default (Settings
+#   → Actions → Policies, gh.io/securely-using-pull_request_target). The
+#   previous version of this workflow fired on that event and was refused at
+#   scheduling time → `startup_failure`, zero jobs, no logs, no merge — the
+#   self-service recovery described below was lost.
+#   `workflow_run` is NOT subject to that policy, and carries the same
+#   supply-chain guarantee as `pull_request_target`: the workflow definition
+#   is read from the DEFAULT branch (main) at run time, so a PR author cannot
+#   inject code into the executor via the PR head.
 #
-# Why two jobs? GitHub refuses to merge while a REQUIRED check is still
-# "in progress". If the job that performs the merge were itself required, it
-# could never merge (its own status is still running at merge time). So:
-#   - rebase-check : verdict only; finishes BEFORE the merge → safe to require
-#   - merge        : performs the rebase-merge
+# Trigger: `ci` completes with `success` AND the run was for a PR (pull
+# request event, not a direct push). The PR must target `dev` and have the
+# matching head_sha (open or already-merged by a race).
 #
-# Runs on `pull_request_target` (workflow file is read from the base branch,
-# so untrusted PR head code never executes here) with only the default
-# runner token (checks: read, pull-requests: write).
+# Self-service recovery (same design as the old version):
+#   * required context startup-fails → push again / next commit to dev
+#                                       → ci re-fires the gate
+#   * merge job (not required) fails  → required contexts still green
+#                                       → click "Merge" manually on the PR
 #
-# Bootstrap: this workflow must already exist on `dev` to auto-merge a PR —
-# the first PR that adds it is merged manually like any other.
+# Permissions: this run uses the default GITHUB_TOKEN, scoped by the workflow
+# file (which lives on main). Needs: pull-requests: write (to merge),
+# contents: write (to delete the head branch after a successful merge),
+# checks: read (implicit).
+#
+# Bootstrap: for the workflow_run trigger to fire, this file must already
+# exist on the DEFAULT branch (main). A first PR that changes it has to be
+# merged manually onto main the same way any other PR is today; after that,
+# auto-merge for dev-PRs is active whenever `ci` lands green on a dev PR.
+#
+# Manual test (before it lands on main): on the PR itself, Actions tab →
+# "Run workflow" (workflow_dispatch) with ref=PR head. That event runs the
+# file as-written on the PR head, so it exercises the merge logic without
+# needing this to be on main yet.
 # ---------------------------------------------------------------------------
 name: auto-merge (dev)
 
 on:
-  pull_request_target:
-    branches: [ dev ]
-    types: [ opened, synchronize, reopened ]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
   workflow_dispatch:
     inputs:
-      pr_number:
-        description: "PR number to evaluate for auto-merge"
+      run_id:
+        description: "Run ID of the completed `ci` run (the head SHA is inferred from it)"
         type: string
         required: true
 
@@ -43,107 +60,117 @@ permissions:
   pull-requests: write
   contents: write
 
-env:
-  # CI jobs that must be green before the rebase-merge is allowed.
-  REQUIRED_CI_JOBS: '["build-and-test", "linux-musl", "verus-verify"]'
-
 jobs:
-  rebase-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Wait for CI green + clean rebase
-        env:
-          REPO: ${{ github.repository }}
-          TOKEN: ${{ github.token }}
-          PR_NUM: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          [[ -n "$PR_NUM" ]] || { echo "::error::no PR number to evaluate"; exit 1; }
-          API="https://api.github.com/repos/$REPO"
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          required=3
-
-          deadline=$(( $(date +%s) + 45 * 60 ))
-          while :; do
-            if (( $(date +%s) > deadline )); then
-              echo "::error::45 min elapsed without a verdict on PR #$PR_NUM."
-              exit 1
-            fi
-
-            pr=$(curl -fsS "${auth[@]}" "$API/pulls/$PR_NUM")
-            merged=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["merged"])')
-            if [[ "$merged" == "True" ]]; then
-              echo "PR #$PR_NUM already merged — passing."
-              exit 0
-            fi
-
-            state=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
-            if [[ "$state" != "open" ]]; then
-              echo "::error::PR #$PR_NUM is $state — not auto-merging."
-              exit 1
-            fi
-
-            rebaseable=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["rebaseable"])')
-            mstate=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["mergeable_state"])')
-            if [[ "$rebaseable" != "True" || "$mstate" == "dirty" ]]; then
-              echo "::error::rebase is not clean (rebaseable=$rebaseable mergeable_state=$mstate). PR is blocked until the head is updated and the conflict is resolved."
-              exit 1
-            fi
-
-            head_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["sha"])')
-            read -r known ok bad <<<"$(REQUIRED_CI_JOBS="$REQUIRED_CI_JOBS" curl -fsS "${auth[@]}" "$API/commits/$head_sha/check-runs" | REQUIRED_CI_JOBS="$REQUIRED_CI_JOBS" python3 -c 'import json,os,sys; req=set(json.loads(os.environ["REQUIRED_CI_JOBS"])); runs=[r for r in json.load(sys.stdin)["check_runs"] if r["name"] in req]; ok=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] in ("success","skipped","neutral")); bad=sum(1 for r in runs if r["status"]=="completed" and r["conclusion"] not in ("success","skipped","neutral")); print(len(runs), ok, bad)')"
-
-            if (( bad > 0 )); then
-              echo "::error::$bad of $required required CI job(s) failed on this head — PR blocked."
-              exit 1
-            fi
-            if (( known >= required && known == ok )); then
-              echo "CI green ($ok/$required) and rebase clean — rebase-check passes."
-              exit 0
-            fi
-
-            echo "$known/$required required CI jobs completed (ok=$ok bad=$bad mergeable_state=$mstate) — sleeping 30s"
-            sleep 30
-          done
-
+  # The gate + action:
+  #   1. ci run concluded success
+  #   2. the ci run was triggered by a pull_request event
+  #   3. an open (or just-merged) PR has that head and targets `dev`
+  #   4. rebase-merge, then delete the head branch
+  #
+  # NOT a required context on `dev` (see setup-branch-protection.sh) — a red
+  # or failing `merge` job never hard-blocks the PR.
   merge:
-    needs: [ rebase-check ]
+    if: >
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request')
+      || (github.event_name == 'workflow_dispatch' && (github.event.inputs.run_id | length) > 0)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Rebase-merge the PR
+      - name: Rebase-merge and delete the head branch
         env:
           REPO: ${{ github.repository }}
           TOKEN: ${{ github.token }}
-          PR_NUM: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
+          # The `ci` run this reaction is about. For `workflow_run` it is the
+          # run we are reacting to; for `workflow_dispatch` it is the run id
+          # passed via the input (a manual test — typically the most recent
+          # successful `ci` run on the PR head).
+          CI_RUN_ID: >-
+            ${{ github.event_name == 'workflow_run'
+                 ? github.event.workflow_run.id
+                 : github.event.inputs.run_id }}
         run: |
           set -euo pipefail
-          [[ -n "$PR_NUM" ]] || { echo "::error::no PR number to merge"; exit 1; }
-          API="https://api.github.com/repos/$REPO"
+          # `ci` runs in this repo, so the API root is github.repository.
+          API="https://api.github.com/repos/${REPO}"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+          push_head_ref() {
+            if git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" \
+                  ":refs/heads/$1" 2>&1; then
+              echo "deleted head branch $1"
+            else
+              echo "note: head branch $1 left in place (already gone or no delete perm)"
+            fi
+          }
+          delete_head_branch() {
+            local pr_num="$1"
+            push_head_ref "$(curl -fsS "${auth[@]}" "$API/pulls/$pr_num" \
+              | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["ref"])')"
+          }
 
+          # 1. The `ci` run this reaction is about must have succeeded AND been
+          #    for a pull_request (not a direct push). The `if:` job guard
+          #    already enforces both, but re-assert here for self-containedness
+          #    and a good log line.
+          ci=$(curl -fsS "${auth[@]}" "$API/actions/runs/$CI_RUN_ID")
+          concl=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("conclusion"))' "$ci")
+          ev=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("event"))' "$ci")
+          head_sha=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["head_sha"])' "$ci")
+
+          if [[ "$concl" != "success" ]]; then
+            echo "::error::ci run $CI_RUN_ID concluded \"$concl\" — not auto-merging (required: success)."
+            exit 1
+          fi
+          if [[ "$ev" != "pull_request" ]]; then
+            echo "ci run $CI_RUN_ID event=\"$ev\" (not pull_request) — nothing to merge."
+            exit 0
+          fi
+
+          # 2. Find the PR whose head_sha matches and which targets dev.
+          #    Search both open and closed — a close may have been a manual
+          #    merge (race with us); handled by the short-circuit below.
+          pr_num=""
+          for st in open closed; do
+            pr_num=$(PR_HEAD="${head_sha}" curl -fsS "${auth[@]}" "$API/pulls?state=${st}&per_page=100" \
+              | PR_HEAD="${head_sha}" python3 -c '
+                    import json, os, sys
+                    req = os.environ["PR_HEAD"]
+                    for pr in json.load(sys.stdin):
+                        if pr["head"]["sha"] == req and pr["base"]["ref"] == "dev":
+                            print(pr["number"])
+                            break
+                  ')
+            if [[ -n "$pr_num" ]]; then
+              break
+            fi
+          done
+          if [[ -z "$pr_num" ]]; then
+            echo "no PR with head_sha=$head_sha targeting dev (already gone) — nothing to merge."
+            exit 0
+          fi
+
+          # 3. Short-circuit: a human merged between `ci` landing and now.
+          #    Just delete the head branch (GitHub already did via the manual
+          #    merge) and exit.
+          already_merged=$(curl -fsS "${auth[@]}" "$API/pulls/$pr_num" \
+            | python3 -c 'import json,sys;print("1" if json.load(sys.stdin).get("merged_at") else "0")')
+          if [[ "$already_merged" == "1" ]]; then
+            echo "PR #$pr_num already merged (manual race) — skipping auto-merge."
+            delete_head_branch "$pr_num"
+            exit 0
+          fi
+
+          # 4. Rebase-merge.
           code=$(curl -sS -o /tmp/merge_out.json -w '%{http_code}' "${auth[@]}" \
             -X PUT -H "Content-Type: application/json" \
             --data '{"merge_method": "rebase"}' \
-            "$API/pulls/$PR_NUM/merge")
+            "$API/pulls/$pr_num/merge")
           if [[ "$code" == "201" || "$code" == "200" ]]; then
-            echo "PR #$PR_NUM rebase-merged ✓"
+            echo "PR #$pr_num rebase-merged"
           else
             echo "::error::rebase-merge failed (http $code):"
             cat /tmp/merge_out.json
             exit 1
           fi
 
-          # Post-merge: delete the head branch (it has served its purpose).
-          # `git push :branch` over the token-HTTPS URL is the reproducible
-          # form (the REST /git/ref delete 404'd in earlier probing).
-          # Non-fatal — cleanup should not mask a successful merge.
-          head_ref=$(curl -fsS "${auth[@]}" "$API/pulls/$PR_NUM" | \
-            python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["ref"])')
-          if git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" \
-                ":refs/heads/$head_ref" 2>&1; then
-            echo "deleted head branch $head_ref ✓"
-          else
-            echo "note: head branch $head_ref left in place (already gone or no delete perm)"
-          fi
+          # 5. Delete the head branch (cleanup, non-fatal).
+          delete_head_branch "$pr_num"
