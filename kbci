@@ -30,9 +30,9 @@ def _tty():
     except Exception:
         return False
 
-C = {"ok": 32, "err": 31, "dim": 9}
+ANSI = {"ok": 32, "err": 31, "dim": 9}
 def C(name):
-    return f"\033[{C[name]}m" if _tty() else ""
+    return f"\033[{ANSI[name]}m" if _tty() else ""
 def RST():
     return "\033[0m" if _tty() else ""
 
