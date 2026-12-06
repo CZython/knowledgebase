@@ -405,15 +405,20 @@ pub(crate) enum Cmd {
         limit: Option<usize>,
     },
 
-    /// Section-first full-text search: the content FTS runs over the
-    /// `sections` index (a page's preamble + its headings); the
-    /// `type:` / `language:` / `tag:` / `Null` / gate-phrase filters run
-    /// over `pages` and restrict *which pages' sections* are searchable.
-    /// A single match returns the section's own-body (or `full_body`
-    /// under `--full`); an ambiguous set returns a narrowing candidate
-    /// list; `--force` takes the top-1. `--json` emits the full-record
-    /// envelope a consuming GUI/agent can filter. (Quick lookup —
-    /// `kb search` is the page-level surface.)
+    /// Two-stage page→section quick lookup (`kb search` is the page-level
+    /// surface; this one adds section-level narrowing). Stage 1 runs the
+    /// full `kb search` query (including all `type:` / `language:` /
+    /// `tag:` / `Null` / gate-phrase filters) over the `pages` FTS index
+    /// and returns a ranked set of *pages*. Stage 2 then — for each page —
+    /// strips the page's own identity words (id / title / gate tokens)
+    /// from the query's residual content terms and matches the remainder
+    /// against `sections.title` **only** (no body FTS, no score): a hit
+    /// selects that section, and a miss (or an empty residual) falls back
+    /// to the page's first heading (or its preamble `*`). A single
+    /// candidate returns the section's `own_body` verbatim (or `full_body`
+    /// under `--full`); N>1 returns a deterministic narrowing candidate
+    /// list; `--force` takes the first. `--json` emits a full-record
+    /// envelope a GUI/agent can filter.
     #[command(alias = "qs")]
     QuickSearch {
         /// One or more search terms, **all flags first** (`--db`, `--json`,
@@ -427,14 +432,14 @@ pub(crate) enum Cmd {
         /// / hint) instead of the human shapes.
         #[arg(long)]
         json: bool,
-        /// Always take the top-1 (skip the ambiguity check).
+        /// Always take the first candidate (skip the ambiguity check).
         #[arg(long)]
         force: bool,
         /// Return `full_body` (incl. subsections) instead of `own_body`.
         #[arg(long)]
         full: bool,
-        /// Cap the SQL `LIMIT` (default 20); a consuming consumer can cap
-        /// further.
+        /// Cap the SQL `LIMIT` on **stage 1**'s page result (default 20);
+        /// a consuming consumer can cap further.
         #[arg(long)]
         limit: Option<usize>,
     },

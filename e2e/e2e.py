@@ -328,6 +328,162 @@ def run_suite(r, workspace_root, db_path, page_count):
         return True
     r.check("14 modify → refresh → search discovers the new token", t14)
 
+    # ───────────────────────────────────────────────────────────────────
+    # 15–19. `kb qs` (page-first, two-stage) — DoN corpus, e2e
+    #
+    # A *minimal* DoN (Daughter of Neunmann) corpus:
+    #   don/void_dragon.md   type:wiki  "Void Dragon = Machine God" / H1 + H2 ×2
+    #   don/gods.md          type:wiki  "DoN — The Gods" / H1 + H2 "Machine God"
+    #
+    # Five assertions, one per page-first behaviour:
+    #   15.  stage-2 title-FTS on a residual term  → single (that section)
+    #   16.  all-identity query (empty residual)   → H1 fallback (single)
+    #   17.  2 pages both fall back to H1          → ambiguous; --force collapses
+    #   18.  --json single: canonical identity, no score, no page_* family
+    #   19.  stage-1 miss                          → clean exit-0 empty
+    #
+    # The pre-seeded seed-pages carry none of the DoN tokens, so they never
+    # enter stage 1 for these queries.
+    # ───────────────────────────────────────────────────────────────────
+
+    don_dir = os.path.join(root, "don")
+    os.makedirs(don_dir, exist_ok=True)
+
+    VOID_DRAGON = """---
+type: wiki
+title: Void Dragon = Machine God (machinesong)
+---
+# Void Dragon = Machine God (machinesong)
+
+The DoN central theory. The Void Dragon is a C'tan in DoN framing and is the
+Machine God (machinesong) in the DoN timeline. See the canon C'tan datasheets
+for raw material.
+
+## Matter Absorption
+
+DoN power, from the Void Dragon datasheet. At the start of each combat phase,
+for each 2+ this model regains 1 lost wound when an enemy vehicle destroyed
+is nearby.
+
+## Reality Unravels
+
+DoN power. When destroyed, on a 4+ within 6 inches this model explodes for
+D3 mortal wounds.
+"""
+
+    GODS = """---
+type: wiki
+title: DoN The Gods
+---
+# DoN The Gods
+
+The canon gods DoN uses - the Machine God (Void Dragon), the Stargod, the
+Emperor, and the four Chaos gods.
+
+## Machine God
+
+In DoN the Machine God is the Void Dragon, a C'tan. See the synthesis page.
+"""
+
+    def _write_don():
+        with open(os.path.join(don_dir, "void_dragon.md"), "w", encoding="utf-8") as f:
+            f.write(VOID_DRAGON)
+        with open(os.path.join(don_dir, "gods.md"), "w", encoding="utf-8") as f:
+            f.write(GODS)
+        rc, o, e = r.kb("refresh", "--db", db_path, "--json")
+        v = json.loads(o)
+        assert v["roots_walked"] == 1, v
+        return True
+
+    def _write_don_single_only():
+        # An isolated single-page corpus under a distinct sub-directory
+        # (the shared `don/` directory remains as-is). Stage-1 then returns
+        # exactly 1 page, and the H1 fallback is unambiguous.
+        don_t2_dir = os.path.join(root, "don_t2")
+        os.makedirs(don_t2_dir, exist_ok=True)
+        with open(os.path.join(don_t2_dir, "void_dragon.md"), "w", encoding="utf-8") as f:
+            f.write(VOID_DRAGON)
+        rc, o, e = r.kb("refresh", "--db", db_path, "--json")
+        v = json.loads(o)
+        assert v["roots_walked"] == 1, v
+        return True
+
+    _write_don()  # populate the 2-page shared corpus; T15 / T17 / T18 / T19 use it.
+
+    # ── 15. qs stage-2 title-FTS picks the residual-matching section ────
+    def t15():
+        rc, out, e = r.kb("qs", "void", "dragon", "matter", "--db", db_path)
+        assert "combat phase" in out, f"T15 expected Matter Absorption body: {out!r}"
+        assert "lost wound" in out, f"T15 expected Matter Absorption body: {out!r}"
+        assert "Reality Unravels" not in out, f"T15 must not leak sibling H2: {out!r}"
+        assert "ambiguous" not in out, f"T15 must be single, not ambiguous: {out!r}"
+        return True
+    r.check("15 qs T1  stage-2 residual → Matter Absorption section (single)", t15)
+
+    # ── 16. qs all-identity query → H1 fallback (intro) ───────────────────
+    #
+    # "machinesong" is in the Void Dragon page's *title* (added specifically
+    # for this test) and in NO other DoN page — so stage-1 is a single-page
+    # hit, and stage-2 strips it as identity (empty residual) → H1 fallback.
+    # Using a single isolated token avoids the two-page ambiguity that
+    # "void dragon" would produce (both pages reference the Machine God).
+    def t16():
+        _write_don_single_only()
+        rc, out, e = r.kb("qs", "machinesong", "--db", db_path)
+        assert "central theory" in out or "C'tan" in out, \
+            f"T16 expected H1 intro paragraph: {out!r}"
+        assert "combat phase" not in out and "lost wound" not in out, \
+            f"T16 H1 own_body must exclude H2 children: {out!r}"
+        assert "ambiguous" not in out, f"T16 must be single: {out!r}"
+        return True
+    r.check("16 qs T2  all-identity → H1 fallback (no H2 children)", t16)
+
+    # ── 17. qs two-page ambiguity + --force collapse ─────────────────────
+    def t17():
+        # NOTE: void_dragon.md and gods.md both stage-1 match "void dragon"
+        # and both fall back to H1 → 2 candidates.
+        rc, out, e = r.kb("qs", "void", "dragon", "--db", db_path)
+        assert "ambiguous" in out, f"T17 expected the narrowing list: {out!r}"
+        assert "--force" in out, f"T17 narrowing list must hint --force: {out!r}"
+        rc2, out2, e2 = r.kb("qs", "void", "dragon", "--force", "--db", db_path)
+        assert "ambiguous" not in out2, f"T17 --force must collapse to single: {out2!r}"
+        assert len(out2) > 0, f"T17 --force must return a body: {out2!r}"
+        return True
+    r.check("17 qs T3  2-page fallback → ambiguity list; --force collapses", t17)
+
+    # ── 18. qs --json single: canonical identity, no score, no page_* ────
+    def t18():
+        rc, out, e = r.kb("qs", "--json", "void", "dragon", "matter", "--db", db_path)
+        v = json.loads(out)
+        assert v.get("status") == "single", f"T18 expected status single: {v}"
+        m = v.get("match")
+        assert m, f"T18 expected a populated match object: {v}"
+        # canonical page-identity keys (matching search/tag/browse/resolve):
+        for k in ["uuid", "id", "title"]:
+            assert k in m, f"T18 match missing canonical key {k!r}: {m}"
+        # qs-specific section span keys:
+        for k in ["ref", "section_title", "own_body"]:
+            assert k in m, f"T18 match missing qs key {k!r}: {m}"
+        # page-first has NO score:
+        assert "score" not in m, f"T18 match must NOT carry a score field: {m}"
+        # legacy / qs-specific identity family + own_hash must be absent:
+        for k in ["page_uuid", "page_uuid_short", "page_display_id",
+                  "page_title", "own_hash"]:
+            assert k not in m, f"T18 legacy key {k!r} must be absent: {m}"
+        return True
+    r.check("18 qs T4  --json single: canonical identity, no score, no page_*", t18)
+
+    # ── 19. qs clean empty on stage-1 miss ───────────────────────────────
+    def t19():
+        # A word no DoN page and no seed page carries. Stage-1 returns zero
+        # pages → empty candidate list → the "no section matched" shape.
+        rc, out, e = r.kb("qs", "unmatched-word-xyzz", "--db", db_path)
+        assert "no section matched" in out or "empty" in out.lower(), \
+            f"T19 expected an empty / no-match shape: {out!r}"
+        assert rc == 0, f"T19 an empty qs must exit 0 (rc={rc})"
+        return True
+    r.check("19 qs T5  stage-1 miss → clean exit-0 empty shape", t19)
+
 # ── CLI ────────────────────────────────────────────────────────────────
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
