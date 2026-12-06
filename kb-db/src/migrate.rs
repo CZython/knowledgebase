@@ -15,7 +15,7 @@
 //! lockstep with `pages`, so the indexer only ever writes `pages` — there is
 //! no external-content table and no sync triggers.
 
-use crate::sql::{Connection, Result};
+use crate::sql::{Connection, OptionalExtension, Result};
 
 /// Current schema version (recorded in `meta.version` for future upgrades).
 pub const SCHEMA_VERSION: &str = "3";
@@ -267,12 +267,96 @@ fn reconcile_pages_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The tables the schema guarantees to exist. `needs_migration` reads this
+/// list against `sqlite_master` — a pure catalog read, no lock.
+const REQUIRED_TABLES: &[&str] = &[
+    "roots",
+    "pages",
+    "page_gates",
+    "page_tags",
+    "meta",
+    "tag_aliases",
+    "links",
+    "sections",
+];
+
+/// A *read-only* answer to "does this connection need one write-pass of
+/// `migrate`?" — `true` when any of the schema guarantees is missing:
+/// one of the required tables absent, a `pages` column rename pending
+/// (old name present, new absent), a guaranteed `pages` column absent, or
+/// the `meta.version` marker not at [`SCHEMA_VERSION`]. Steady state — an
+/// already-migrated DB — returns `false`.
+///
+/// This is the lock-free half of the migration contract: `migrate` takes
+/// the WAL writer lock (schema DDL, the `meta` upsert), and a CLI invocation
+/// that is purely a read (e.g. `kb search`) must not pay that cost. With N
+/// concurrent `kb` invocations there is one writer at a time — a probe
+/// first means N readers + (at most one) writer instead of N writers
+/// queueing (the `database is locked` regression: 6 concurrent `kb search`
+/// → ~3 failures because every startup re-ran the idempotent-but-writing
+/// `migrate` against each other with no `busy_timeout`).
+pub fn needs_migration(conn: &Connection) -> Result<bool> {
+    // (a) any required table missing.
+    let mut missing_table = false;
+    for t in REQUIRED_TABLES {
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            crate::sql::params![t],
+            |r| r.get(0),
+        )?;
+        if present == 0 {
+            missing_table = true;
+            break;
+        }
+    }
+    if missing_table {
+        return Ok(true);
+    }
+
+    // (b) a `pages` column rename pending, or (c) a guaranteed column absent.
+    // Both are pure catalog reads (`PRAGMA table_info`).
+    let current: Vec<String> = conn
+        .prepare("PRAGMA table_info(pages)")?
+        .query_map((), |r| r.get::<_, String>(1))?
+        .collect::<Result<_>>()?;
+    for (old, new) in PAGES_COLUMN_RENAMES {
+        let has_old = current.iter().any(|c| c == old);
+        let has_new = current.iter().any(|c| c == new);
+        if has_old && !has_new {
+            return Ok(true);
+        }
+    }
+    for col in PAGES_COLUMNS {
+        if !current.iter().any(|c| c == col) {
+            return Ok(true);
+        }
+    }
+
+    // (d) version marker not present or not at the current schema version.
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'version'", (), |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v.as_deref() != Some(SCHEMA_VERSION))
+}
+
 /// Apply the schema to `conn`. Idempotent — safe to call on every open —
 /// and *upward*: a database created by an older version (whose `pages`
 /// table predates a column rename/addition) is reconciled to the current
 /// column set — renaming in place, preserving data — rather than failing
 /// on the first write.
+///
+/// On a steady-state (already-migrated) DB this is a **no-op**: it takes
+/// the read-only [`needs_migration`] probe first and only runs the
+/// write-path DDL when the probe reports a gap. This is what keeps read-only
+/// CLI invocations (e.g. concurrent `kb search`) from taking the WAL writer
+/// lock at startup and `database is locked`-ing each other (see
+/// `needs_migration` docs).
 pub fn migrate(conn: &Connection) -> Result<()> {
+    if !needs_migration(conn)? {
+        return Ok(());
+    }
     conn.execute_batch(SCHEMA_SQL)?;
     reconcile_pages_columns(conn)?;
     conn.execute_batch(POST_RECONCILE_INDEXES_SQL)?;
@@ -503,5 +587,125 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v.as_deref(), Some("token bucket"));
+    }
+
+    // ---------------------------------------------------------------------
+    // needs_migration — the lock-free half of the migration contract (read-only
+    // probe; `migrate` short-circuits on it). Regression: 6 concurrent `kb
+    // search` → ~3 fail with `database is locked`, because each startup
+    // re-ran the idempotent-but-writing `migrate` path (schema DDL + meta
+    // upsert) with no probe gate and no busy_timeout.
+    // ---------------------------------------------------------------------
+
+    fn fresh() -> Connection {
+        Connection::open_in_memory().unwrap()
+    }
+
+    /// A brand-new DB needs one write-pass (no tables yet).
+    #[test]
+    fn needs_migration_fresh_db_reports_true() {
+        assert!(needs_migration(&fresh()).unwrap());
+    }
+
+    /// A fully-migrated DB reports `false` — steady state.
+    #[test]
+    fn needs_migration_steady_state_reports_false() {
+        let c = fresh();
+        migrate(&c).unwrap();
+        assert!(!needs_migration(&c).unwrap());
+        // And a second `migrate` must now short-circuit as a no-op — same
+        // result as before, but read-only.
+        migrate(&c).unwrap();
+    }
+
+    /// Dropping any required table forces a re-write.
+    #[test]
+    fn needs_migration_missing_table_reports_true() {
+        let c = fresh();
+        migrate(&c).unwrap();
+        c.execute_batch("DROP TABLE sections").unwrap();
+        assert!(needs_migration(&c).unwrap());
+        // ...and `migrate` re-creates it.
+        migrate(&c).unwrap();
+        assert!(!needs_migration(&c).unwrap());
+    }
+
+    /// A `meta.version` older than SCHEMA_VERSION (a downgraded DB) is
+    /// treated as "needs (re-)apply" — matches the `migrate` write-path
+    /// behaviour of the `INSERT … ON CONFLICT DO UPDATE` upsert.
+    #[test]
+    fn needs_migration_stale_version_reports_true() {
+        let c = fresh();
+        migrate(&c).unwrap();
+        c.execute("UPDATE meta SET value = '2' WHERE key = 'version'", [])
+            .unwrap();
+        assert!(needs_migration(&c).unwrap());
+        migrate(&c).unwrap();
+        assert!(!needs_migration(&c).unwrap());
+    }
+
+    /// The rename case already exercised by
+    /// `migrate_renames_search_terms_to_search_required_phrase_preserving_data`
+    /// (data-preserving); the probe must flag it as `true` so the write-path
+    /// is reached at all.
+    #[test]
+    fn needs_migration_renames_pending_reports_true() {
+        let c = fresh();
+        c.execute_batch(
+            "CREATE TABLE pages (
+               abs_path TEXT NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL,
+               root TEXT NOT NULL, rel_path TEXT NOT NULL, title TEXT,
+               language TEXT, description TEXT, search_terms TEXT,
+               frontmatter_text TEXT, body TEXT, mtime_ns INTEGER NOT NULL,
+               content_hash TEXT NOT NULL, created_at TEXT, updated_at TEXT,
+               PRIMARY KEY (abs_path))",
+        )
+        .unwrap();
+        assert!(
+            needs_migration(&c).unwrap(),
+            "rename search_terms → search_required_phrase pending → probe true"
+        );
+        migrate(&c).unwrap();
+        assert!(!needs_migration(&c).unwrap());
+    }
+
+    /// Regression for the "6 concurrent `kb search` → ~3 die with `database
+    /// is locked`" report. N concurrent *steady-state* start-ups (open +
+    /// migrate) must all succeed: with the probe in place they are N readers
+    /// (no write-path), and `Db::open` now sets `busy_timeout` so the
+    /// one-off *migration* case (DB not yet up to date) queues instead of
+    /// hard-erroring on the WAL writer lock.
+    #[test]
+    fn steady_state_startups_are_concurrency_safe() {
+        use crate::{sql::Error as DbErr, Db};
+        type Startup = std::result::Result<(), DbErr>;
+        const N: usize = 8;
+        let path = std::env::temp_dir().join("kb_migrate_concurrency_safe.db");
+        let _ = std::fs::remove_file(&path);
+        // Seed a fully-migrated DB up front (one connection, clean).
+        {
+            let seed = Db::open(&path).unwrap();
+            seed.migrate().unwrap();
+        }
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || -> Startup {
+                let db = Db::open(&p)?;
+                db.migrate()?;
+                Ok(())
+            }));
+        }
+        let failures: Vec<(usize, DbErr)> = handles
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.join().expect("thread panicked").err().map(|e| (i, e)))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{n} of {N} steady-state start-ups failed with {failures:?}",
+            n = failures.len()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
