@@ -72,7 +72,7 @@ jobs:
   noop:
     if: >
       !((github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request')
-        || (github.event_name == 'workflow_dispatch' && (github.event.inputs.run_id | length) > 0))
+        || (github.event_name == 'workflow_dispatch' && github.event.inputs.run_id != ''))
     runs-on: ubuntu-latest
     steps:
       - name: Nothing to do (not a green ci-for-a-PR event)
@@ -89,7 +89,7 @@ jobs:
   merge:
     if: >
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request')
-      || (github.event_name == 'workflow_dispatch' && (github.event.inputs.run_id | length) > 0)
+      || (github.event_name == 'workflow_dispatch' && github.event.inputs.run_id != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -97,13 +97,18 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           TOKEN: ${{ github.token }}
-          # The id of the `ci` run this reaction is about. Resolved via
-          # `case()` because the GitHub expression language has no ternary
-          # operator. case(pred, value, default) returns `value` when
-          # `pred` is true, else `default`.
-          CI_RUN_ID: ${{ case(github.event_name == 'workflow_run', github.event.workflow_run.id, github.event.inputs.run_id) }}
+          # The id of the `ci` run this reaction is about, as two simple
+          # property refs (the expression language supports only a limited
+          # operator set — no ternary, no pipe — so the choice is made in
+          # bash, not in the expression). The irrelevant one is empty string.
+          CI_RUN_ID_WR: ${{ github.event.workflow_run.id }}
+          CI_RUN_ID_WD: ${{ github.event.inputs.run_id }}
         run: |
           set -euo pipefail
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_run) CI_RUN_ID="${CI_RUN_ID_WR}" ;;
+            *)            CI_RUN_ID="${CI_RUN_ID_WD}" ;;
+          esac
           if [[ ! "${CI_RUN_ID}" =~ ^[0-9]+$ ]]; then
             echo "::warning::could not resolve CI_RUN_ID (event=${GITHUB_EVENT_NAME}) — got: '${CI_RUN_ID}'"
             exit 1
