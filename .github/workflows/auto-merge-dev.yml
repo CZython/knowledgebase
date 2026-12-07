@@ -45,6 +45,10 @@
 name: auto-merge (dev)
 
 on:
+  # `push` is NOT in `on:`, but GitHub still runs this workflow on push and
+  # `pull_request` (the workflow's `on:` filters the *context trigger*; the
+  # "push-to-branch" event always fires and the default event name is
+  # `push`). The job `if:` below skips both cleanly so the run is not red.
   workflow_run:
     workflows: [ci]
     types: [completed]
@@ -61,6 +65,19 @@ permissions:
   contents: write
 
 jobs:
+  # Succeeds (one trivial step) on every run where the `merge` job is
+  # skipped. A run whose only job is skipped reports `conclusion: failure`
+  # (red X); adding a completed job makes the whole run green. The condition
+  # is the exact negation of `merge.if` below.
+  noop:
+    if: >
+      !((github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request')
+        || (github.event_name == 'workflow_dispatch' && (github.event.inputs.run_id | length) > 0))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Nothing to do (not a green ci-for-a-PR event)
+        run: echo "event=${GITHUB_EVENT_NAME:-<none>}; nothing to merge."
+
   # The gate + action:
   #   1. ci run concluded success
   #   2. the ci run was triggered by a pull_request event
