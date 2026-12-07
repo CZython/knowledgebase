@@ -97,16 +97,18 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           TOKEN: ${{ github.token }}
-          # The `ci` run this reaction is about. For `workflow_run` it is the
-          # run we are reacting to; for `workflow_dispatch` it is the run id
-          # passed via the input (a manual test — typically the most recent
-          # successful `ci` run on the PR head).
-          CI_RUN_ID: >-
-            ${{ github.event_name == 'workflow_run'
-                 ? github.event.workflow_run.id
-                 : github.event.inputs.run_id }}
+          # The id of the `ci` run this reaction is about. Resolved via
+          # `case()` because the GitHub expression language has no ternary
+          # operator. case(pred, value, default) returns `value` when
+          # `pred` is true, else `default`.
+          CI_RUN_ID: ${{ case(github.event_name == 'workflow_run', github.event.workflow_run.id, github.event.inputs.run_id) }}
         run: |
           set -euo pipefail
+          if [[ ! "${CI_RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::warning::could not resolve CI_RUN_ID (event=${GITHUB_EVENT_NAME}) — got: '${CI_RUN_ID}'"
+            exit 1
+          fi
+
           # `ci` runs in this repo, so the API root is github.repository.
           API="https://api.github.com/repos/${REPO}"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
