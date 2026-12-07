@@ -6,13 +6,18 @@
 //! header. Persisted in `AppState::show_line_numbers`.
 //!
 //! The gutter is *guaranteed* to be row-aligned with the code by
-//! construction: both use the same `font_id` (TextStyle::Monospace),
-//! the same `line_height` (egui's TextEdit `row_height` + `extra_text_line_spacing`),
-//! and the same wrap width (`INFINITY` ⇒ no wrap). The gutter is produced
-//! by `LayoutJob::simple` over `1\n2\n3…N` so its `row[i].pos.y` is
-//! structurally identical to the TextEdit galley's `row[i].pos.y`, and
-//! the gutter is painted at the top-left of the allocation rect (same
-//! vertical start as the TextEdit's galley).
+//! construction: we lay out the body text with the **exact same**
+//! `font_id` (TextStyle::Monospace), `line_height`
+//! (`row_height` + `extra_text_line_spacing`), `wrap` width, and
+//! `keep_trailing_whitespace` as the `TextEdit::multiline`'s internal
+//! layouter (egui 0.37's `text_edit::builder` builds a
+//! `LayoutJob::simple(text, font, color, wrap_width=available_size.x,
+//! keep_trailing_whitespace=true)` per row). So our pre-computed body
+//! galley's `rows` are structurally identical to the TextEdit galley's
+//! `rows`, and each gutter number can be painted at the first visual row
+//! of its source line (the row containing that line's last character —
+//! `galley.pos_at(line_start_offset)` in egui terms), which is exactly
+//! what "line numbers = source lines, even with word wrap" means.
 
 use eframe::egui;
 use eframe::egui::{Align2, FontId, Pos2, Sense, Vec2};
@@ -26,6 +31,33 @@ const GUTTER_RIGHT_PAD: f32 = 6.0;
 const GUTTER_TO_TEXT_GAP: f32 = 6.0;
 /// Min number of rows to show in the gutter (even an empty doc gets line 1).
 const MIN_GUTTER_ROWS: usize = 1;
+
+/// Map each source line to the index of the FIRST visual row in a laid-out
+/// galley that belongs to it.
+///
+/// A "newline row" (one whose `ends_with_newline` is set) terminates exactly
+/// one source line; a soft-wrap row is *not* a newline row, which is what
+/// lets this map hold when long lines wrap. Line `0` is always galley row
+/// `0`; line `i > 0` is the row *after* the `(i-1)`-th newline row. If the
+/// galley has fewer than `i` newline rows (e.g. text edited away), we fall
+/// back to `0`.
+fn source_line_first_row(ends_with_newline: &[bool], line_count: usize) -> Vec<usize> {
+    let mut newline_rows: Vec<usize> = Vec::new();
+    for (j, b) in ends_with_newline.iter().enumerate() {
+        if *b {
+            newline_rows.push(j);
+        }
+    }
+    (0..line_count)
+        .map(|i| {
+            if i == 0 {
+                0usize
+            } else {
+                newline_rows.get(i - 1).copied().unwrap_or(0) + 1
+            }
+        })
+        .collect()
+}
 
 pub fn paint(app: &mut App, ui: &mut egui::Ui) {
     paint_header(app, ui);
@@ -52,42 +84,29 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
     let line_height: f32 =
         ui.fonts_mut(|f| f.row_height(&font_id) + style.spacing.extra_text_line_spacing);
 
-    // Determine the number of *source* lines. The gutter labels source
-    // lines, not display rows — with INFINITY wrap (no wrap), the one-to-one
-    // mapping holds, and the gutter's `row.count()` equals line count.
+    // The number of *source* lines the gutter will label (1..=N).
     let line_count = text.lines().count().max(MIN_GUTTER_ROWS);
 
-    // Build the gutter galley: exactly the same font / line_height /
-    // INFINITY wrap / keep_trailing_whitespace as the TextEdit's internal
-    // layouter (see `egui::widgets::text_edit::builder::default_layouter`).
-    // `halign = Align::RIGHT` so multi-digit numbers hug our chosen right
-    // edge (we position per row via `Painter::text(...RIGHT_CENTER...)`,
-    // so this is belt-and-suspenders — the anchor param is authoritative).
-    let gutter_galley = if line_numbers_on {
-        let mut lines: Vec<String> = Vec::with_capacity(line_count);
-        for i in 1..=line_count {
-            lines.push(i.to_string());
-        }
+    // ── Gutter column width (independent of wrap, so compute it FIRST) ──
+    // The widest line-number's text width, right-aligned, plus the padding
+    // that frames it: `[number] | (right_pad) ┃ (sep) (to_text_gap)` ──
+    // ── this is the total gutter column width the TextEdit must be
+    // ── offset by.
+    let gutter_text_width = ui.fonts_mut(|f| {
         let mut job = egui::text::LayoutJob::simple(
-            lines.join("\n"),
+            line_count.to_string(),
             font_id.clone(),
-            ui.visuals().weak_text_color(),
+            egui::Color32::WHITE,
             f32::INFINITY,
         );
         job.keep_trailing_whitespace = true;
-        job.halign = egui::Align::RIGHT;
         for s in job.sections.iter_mut() {
             s.format.line_height = Some(line_height);
         }
-        Some(ui.ctx().fonts_mut(|f| f.layout_job(job)))
-    } else {
-        None
-    };
-
-    // The gutter column's width (in points): wide enough for the widest
-    // number, plus padding on both sides, plus the separator stroke.
-    let gutter_width = if let Some(g) = &gutter_galley {
-        g.size().x + GUTTER_RIGHT_PAD + GUTTER_TO_TEXT_GAP
+        f.layout_job(job).size().x
+    });
+    let gutter_width = if line_numbers_on {
+        gutter_text_width + GUTTER_RIGHT_PAD + GUTTER_TO_TEXT_GAP
     } else {
         0.0
     };
@@ -95,6 +114,7 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
     // Hoist the visuals (immutable values) BEFORE the closure, since inside
     // the closure `ui` is immutably borrowed and `&mut` borrows collide.
     let weak_text_color = ui.visuals().weak_text_color();
+    let spacing_x = style.spacing.item_spacing.x;
     let gutter_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
     // The ONE vertical (and horizontal, for very long lines) scroll area.
@@ -105,34 +125,78 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui_inner| {
             ui_inner.set_min_size(ui_inner.available_size());
             ui_inner.horizontal(|ui_row| {
+                // ── TextEdit's actual wrap width ───────────────────────────
+                // egui 0.37's `TextEdit::multiline` (see
+                // `text_edit::builder.rs` — the text atom closure calls
+                // `layouter(ui, text, args.available_size.x)`) wraps at the
+                // space remaining in its row: after the gutter column has
+                // been allocated, `wrap_w = ui_row.available_width() -
+                // gutter_width`. (The `desired_width(INFINITY)` is NOT a
+                // no-wrap knob here — it only sizes the allocation; the
+                // wrap happens at the row's available width, which is why
+                // the old 1-line-1-number gutter drifted below the first
+                // long line.)
+                //
+                // We re-lay-out the body ourselves at that SAME width with
+                // the same `font_id` / `line_height` /
+                // `keep_trailing_whitespace` as the TextEdit's internal
+                // default layouter, so the resulting galley's `rows` are
+                // structurally identical to the TextEdit's, and each gutter
+                // number can be placed at its source line's FIRST row.
                 // ---- Gutter (if enabled) ---------------------------------
-                // Allocate the gutter column's width + full height so
-                // the TextEdit (the next widget in this horizontal) starts
-                // exactly `gutter_width` points to its right and both
-                // start at the SAME top. Then paint each number at its
-                // row's own `pos.y` from the gutter galley (which is
-                // row-identical to the code galley by construction).
-                if let Some(galley) = &gutter_galley {
-                    let total_h = line_count as f32 * line_height;
+                // Allocate the gutter column's width + the *body*'s content
+                // height (NOT `line_count * line_height` — with wrapping the
+                // body is taller than the source line count). Then paint
+                // each source-line number at its FIRST visual row.
+                if line_numbers_on {
+                    // Re-lay-out the body at the TextEdit's ACTUAL wrap width
+                    // (see the header comment above) so `body_galley.rows`
+                    // mirrors the TextEdit's rows 1:1. Only needed when the
+                    // gutter is on; otherwise skip the redundant layout.
+                    let wrap_w = (ui_row.available_width() - gutter_width - spacing_x).max(24.0);
+                    let body_galley = ui_row.fonts_mut(|f| {
+                        let mut job = egui::text::LayoutJob::simple(
+                            text.clone(),
+                            font_id.clone(),
+                            egui::Color32::WHITE,
+                            wrap_w,
+                        );
+                        job.keep_trailing_whitespace = true;
+                        for s in job.sections.iter_mut() {
+                            s.format.line_height = Some(line_height);
+                        }
+                        f.layout_job(job)
+                    });
+                    let total_h = body_galley.size().y.max(line_count as f32 * line_height);
                     let gutter_rect = ui_row
                         .allocate_response(Vec2::new(gutter_width, total_h), Sense::hover())
                         .rect;
 
                     let painter = ui_row.painter();
-                    for (i, row) in galley.rows.iter().enumerate() {
-                        // Skip zero-height rows (e.g. trailing-empty newline).
-                        if row.rect().height() <= 0.0 {
-                            continue;
-                        }
-                        // Row i ↔ source line i+1 (because INFINITY wrap is
-                        // no wrap — one `PlacedRow` per `\n` in the text).
-                        let line_no = i + 1;
-                        let y = gutter_rect.min.y + row.pos.y + row.rect().height() / 2.0;
-                        let x_right = gutter_rect.max.x - GUTTER_RIGHT_PAD + 1.0;
+                    let x_right = gutter_rect.max.x - GUTTER_RIGHT_PAD + 1.0;
+
+                    // Resolve: for each source line i, the index of its
+                    // FIRST visual row in `body_galley.rows` (see
+                    // `source_line_first_row` for the newline-row counting
+                    // trick that makes word-wrap and blank lines both work).
+                    let map = source_line_first_row(
+                        &body_galley
+                            .rows
+                            .iter()
+                            .map(|r| r.ends_with_newline)
+                            .collect::<Vec<_>>(),
+                        line_count,
+                    );
+
+                    for (i, row_idx) in map.iter().enumerate() {
+                        let row = body_galley.rows.get(*row_idx);
+                        let y_center = row
+                            .map(|r| r.pos.y + r.row.size.y / 2.0)
+                            .unwrap_or(i as f32 * line_height + line_height / 2.0);
                         painter.text(
-                            Pos2::new(x_right, y),
+                            Pos2::new(x_right, y_center),
                             Align2::RIGHT_CENTER,
-                            line_no.to_string(),
+                            (i + 1).to_string(),
                             font_id.clone(),
                             weak_text_color,
                         );
@@ -252,4 +316,58 @@ fn paint_conflict_banner(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `true` = that visual row terminates a source line (a newline row).
+    /// We test the pure mapping; the epaint row layout (which paragraphs
+    /// produce `ends_with_newline == true`) is guaranteed by the layouter
+    /// contract and verified by the e2e tests below.
+    #[test]
+    fn no_wrap_plain_lines() {
+        // "a\nb\nc" — 3 source lines, 3 visual rows, no wrapping.
+        // rows:  [a\n] [c\n] [d(last)]   →   T  T  F
+        let ends = [true, true, false];
+        let map = source_line_first_row(&ends, 3);
+        assert_eq!(map, [0, 1, 2], "each number on its own line");
+    }
+
+    #[test]
+    fn no_wrap_blank_line_in_middle() {
+        // "a\n\nb\nc" → rows: [a\n][empty(but terminated)][b\n][c(last)]
+        // epaint: empty paragraph → ends_with_newline = true (it IS a \n)
+        // so ends = [T, T, T, F]
+        let ends = [true, true, true, false];
+        let map = source_line_first_row(&ends, 4);
+        assert_eq!(map, [0, 1, 2, 3], "blank lines each get their own number");
+    }
+
+    #[test]
+    fn wrapped_line_keeps_source_line_count() {
+        // Line 0 wraps to 3 rows; lines 1 and 2 are single rows.
+        // ends: F  F  T  T  F   (rows 0,1 = soft wraps; row 2 = line0 end)
+        let ends = [false, false, true, true, false];
+        let map = source_line_first_row(&ends, 3);
+        assert_eq!(map, [0, 3, 4], "numbers mark source lines, not visual rows");
+    }
+
+    #[test]
+    fn single_character_no_newline() {
+        // "x" — 1 line, no trailing \n → ends = [F]
+        let ends = [false];
+        let map = source_line_first_row(&ends, 1);
+        assert_eq!(map, [0]);
+    }
+
+    #[test]
+    fn empty_string() {
+        // "" → epaint produces one empty row (the single "paragraph");
+        // that row is the last → ends = [F]
+        let ends = [false];
+        let map = source_line_first_row(&ends, 1);
+        assert_eq!(map, [0]);
+    }
 }

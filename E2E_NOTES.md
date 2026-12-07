@@ -186,16 +186,14 @@ and the protocol-level facts that any future e2e work needs.
 - Cursor navigation via `egui::Key::End` (move to end of line) and
   `egui::Key::Ctrl+End` (move to end of document). The test should use
   `c.shortcut(egui::Key::End, true)` for "move to document end".
-- Word wrap: egui's `TextEdit::multiline` does not word-wrap by default
-  (the `wrap` flag is off). Long lines extend past the right edge and are
-  *visually clipped*. To assert line numbering in the test, the test should
-  read the file on disk and count newlines (not the GUI layout).
-- To verify word-wrap *rendering* from the test, the test should compare
-  the `MultilineTextInput` node's `bounds().width()` (the widget width is
-  the *available* width, not the *content* width). egui does not expose
-  the content width via accesskit — but a **visual** check is possible via
-  `Client::screenshot()` and pixel comparison, or by reading the on-disk
-  text and asserting the *source* contains the wrapped lines.
+- Word wrap: egui 0.37's `TextEdit::multiline` **does** word-wrap at the
+  row's available width (`desired_width(INFINITY)` only sizes the
+  allocation, not the wrap). `editor.rs` therefore re-lays-out the body
+  with the same width and font to compute the source-line →
+  visual-row map (`source_line_first_row`). To assert line numbering,
+  read the file on disk and count newlines (not the GUI layout); to verify
+  wrap *rendering*, assert the `MultilineTextInput` bounds width ≈ row
+  available width (not the content width) or use a screenshot pixel check.
 
 ### `Save` path
 
