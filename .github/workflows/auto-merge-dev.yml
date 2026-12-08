@@ -117,18 +117,28 @@ jobs:
           # `ci` runs in this repo, so the API root is github.repository.
           API="https://api.github.com/repos/${REPO}"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          push_head_ref() {
-            if git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" \
-                  ":refs/heads/$1" 2>&1; then
-              echo "deleted head branch $1"
-            else
-              echo "note: head branch $1 left in place (already gone or no delete perm)"
-            fi
-          }
           delete_head_branch() {
             local pr_num="$1"
-            push_head_ref "$(curl -fsS "${auth[@]}" "$API/pulls/$pr_num" \
+            local head_ref
+            head_ref="$(curl -fsS "${auth[@]}" "$API/pulls/$pr_num" \
               | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["ref"])')"
+            if [[ "$head_ref" == "main" || "$head_ref" == "dev" ]]; then
+              echo "note: not deleting long-lived head branch ${head_ref}"
+              return 0
+            fi
+            # DELETE /git/refs/heads/<branch> is the real branch-delete
+            # REST endpoint (success → 204). There is no DELETE /branches/{name}.
+            # Stateless — the runner never checks out, which git push :refs/heads/
+            # would need.
+            local code
+            code=$(curl -sS -o /tmp/branch_del.json -w '%{http_code}' "${auth[@]}" \
+              -X DELETE "$API/git/refs/heads/${head_ref}")
+            if [[ "$code" == "204" || "$code" == "200" ]]; then
+              echo "deleted head branch ${head_ref}"
+            else
+              echo "note: head branch ${head_ref} left in place (http ${code}):"
+              cat /tmp/branch_del.json
+            fi
           }
 
           # 1. The `ci` run this reaction is about must have succeeded AND been
