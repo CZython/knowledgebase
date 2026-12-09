@@ -23,6 +23,13 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
     let searching = app.home_search_in_flight().is_some();
     let rows: Vec<crate::state::SearchHit> = app.state().search.rows.clone();
     let has_results = !rows.is_empty();
+    // A modal over the shell owns keyboard focus; the Home field must not
+    // steal it while any of these is open.
+    let modal_open = app.state().search.open
+        || app.state().settings_open
+        || app.state().create_open
+        || app.state().conflict_diff_open
+        || app.state().convert_open;
 
     // --- Header block (title + search field + action row) ---------------
     // Vertically centre it while there are no results yet (the "launch
@@ -48,6 +55,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
         let resp = ui.add_sized(
             egui::vec2(width, 40.0),
             egui::TextEdit::singleline(&mut local)
+                .id_salt("home_search")
                 .hint_text("type a query, page title, tag, or uuid…")
                 .desired_width(width),
         );
@@ -60,6 +68,14 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
                 app.open_page(&abs);
             }
             return;
+        }
+        // Keep the Home search field focused (and re-focus it after the
+        // results reflow moves it / after an earlier search surrendered
+        // focus). A stable `id_salt` makes the id survive that reflow; the
+        // explicit request makes "click the field to type again" reliable.
+        // Modals above the shell own focus, so leave them alone.
+        if !modal_open && !resp.has_focus() {
+            resp.request_focus();
         }
         // Live-update the shared query so `tick_home_search` and the Cmd+K
         // overlay both see the current text.

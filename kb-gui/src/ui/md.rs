@@ -248,9 +248,61 @@ impl Block {
                 };
                 Some(lines[idx].0..end)
             }
+            // A thematic break / horizontal rule is its own source line.
+            Block::Rule => {
+                let idx = lines.iter().position(|(_, l)| is_rule_line(l))?;
+                Some(lines[idx].0..end_of(&lines, idx))
+            }
+            // An HTML block's raw source is the run of lines that concatenate
+            // to its text (HTML blocks can span several lines).
+            Block::Html { text } => {
+                let target = text.trim_end_matches('\n');
+                if target.trim().is_empty() {
+                    return None;
+                }
+                for i in 0..lines.len() {
+                    if lines[i].1.trim().is_empty() {
+                        continue;
+                    }
+                    let j_max = run_end_index(&lines, i);
+                    for j in i..=j_max {
+                        let run = lines[i..=j]
+                            .iter()
+                            .map(|(_, l)| *l)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if run.trim_end() == target {
+                            return Some(lines[i].0..end_of(&lines, j));
+                        }
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
+}
+
+/// True if the line is a thematic break (`---`, `***`, `___`, allowing spaces
+/// between the marker characters).
+fn is_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    let mut marker = None;
+    let mut count = 0usize;
+    for c in t.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        match marker {
+            None if matches!(c, '-' | '*' | '_') => {
+                marker = Some(c);
+                count += 1;
+            }
+            Some(m) if m == c => count += 1,
+            _ => return false,
+        }
+    }
+    marker.is_some() && count >= 3
 }
 
 /// Extract the content of a single-line Markdown list item from a raw source
@@ -1214,8 +1266,13 @@ mod tests {
         let d = parse(body);
         for &idx in &d.root {
             match &d.blocks[idx] {
-                Block::Heading { .. } | Block::Paragraph { .. } | Block::Code { .. } => {}
-                // Rule, Quote, List, Table, Html all return None.
+                Block::Heading { .. }
+                | Block::Paragraph { .. }
+                | Block::Code { .. }
+                | Block::Rule
+                | Block::Html { .. } => {}
+                // Quote, List, ListItem, Table still resolve via their
+                // sub-unit walkers rather than `Block::range`.
                 other => {
                     assert!(
                         other.range(body).is_none(),

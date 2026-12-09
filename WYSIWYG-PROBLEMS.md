@@ -144,6 +144,15 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
 - [x] C4 — e2e coverage in `tests/e2e_inspection.rs` (or a new test file):
   double-click a line → type → Up/Down to the next line → type → click
   outside → assert both edits persisted to disk. (Test: `e2e_c4_edit_navigation`.)
+- [x] C5 — **One source line = one edit field**, for every body line except
+  frontmatter (heading / paragraph / code / tight-list item / thematic break /
+  raw HTML). Each field is a **single-line** `TextEdit` showing the verbatim
+  Markdown line, so markers (`#`, `-`, `**`, backticks, …) are visible and
+  preserved on commit. In a mixed-content block, entering edit mode turns the
+  whole block into a stack of those raw line fields; Up/Down walks source lines
+  across block boundaries and Enter moves to the next line. This replaces the
+  old per-block multiline fields (headings/paragraphs/code/tight lists), which
+  broke the line-by-line arrow behaviour. (`splice::line_edits_in_range`.)
 
 ---
 

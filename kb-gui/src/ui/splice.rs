@@ -106,68 +106,196 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
     for &idx in &doc.root {
         let block = &doc.blocks[idx];
         match block {
-            Block::Heading { level, inlines } => {
+            Block::Heading { level, .. } => {
                 let Some(range) = block.range(body) else {
                     continue;
                 };
-                out.push(BlockEdit {
-                    kind: BlockKind::Heading(*level),
-                    plain_text: flat_text(inlines),
-                    body_range: range,
-                    root_idx: idx,
-                    sub_index: 0,
-                });
+                out.extend(line_edits_in_range(
+                    &lines_of(body),
+                    idx,
+                    BlockKind::Heading(*level),
+                    range,
+                ));
             }
-            Block::Paragraph { inlines } => {
+            Block::Paragraph { .. } => {
                 let Some(range) = block.range(body) else {
                     continue;
                 };
-                out.push(BlockEdit {
-                    kind: BlockKind::Paragraph,
-                    plain_text: flat_text(inlines),
-                    body_range: range,
-                    root_idx: idx,
-                    sub_index: 0,
-                });
+                out.extend(line_edits_in_range(
+                    &lines_of(body),
+                    idx,
+                    BlockKind::Paragraph,
+                    range,
+                ));
             }
-            Block::Code { text, lang } => {
+            Block::Code { lang, .. } => {
                 let Some(range) = block.range(body) else {
                     continue;
                 };
-                out.push(BlockEdit {
-                    kind: BlockKind::Code {
+                out.extend(line_edits_in_range(
+                    &lines_of(body),
+                    idx,
+                    BlockKind::Code {
                         lang: lang.clone(),
                         fenced: lang.is_some(),
                     },
-                    plain_text: text.clone(),
-                    body_range: range,
-                    root_idx: idx,
-                    sub_index: 0,
-                });
+                    range,
+                ));
             }
-            // A simple tight list (single-line items, no tasks, no block
-            // children, contiguous) is splicable as one multi-line field: the
-            // plain text is the item texts joined by `\n` and the span is the
-            // contiguous item run (see `tight_list_span`). Complex lists (or
-            // any unresolvable span) degrade to per-item `ListItem` sub-units
-            // (B2) so loose / nested items are still editable individually.
+            // A simple tight list (single-line items, no block children,
+            // contiguous) is splicable as one raw field per source line. Each
+            // field shows the verbatim source line (bullet / task box + text),
+            // so the marker itself is editable and round-trips byte-for-byte.
+            // Complex lists (or any unresolvable span) degrade to per-item
+            // `ListItem` sub-units (B2) so loose / nested items are still
+            // editable individually.
             Block::List { items, .. } => {
                 if let Some(b) = tight_list_span_for(doc, body, idx) {
-                    out.push(b);
+                    out.extend(line_edits_in_range(
+                        &lines_of(body),
+                        idx,
+                        b.kind.clone(),
+                        b.body_range.clone(),
+                    ));
                 } else {
-                    out.extend(list_subunits(doc, body, idx, lines_of(body), items));
+                    let lines = lines_of(body);
+                    let units = list_subunits(doc, body, idx, lines.clone(), items);
+                    out.extend(container_line_edits(
+                        &lines,
+                        idx,
+                        BlockKind::ListItem,
+                        &units,
+                        true,
+                    ));
                 }
             }
-            // B2: a blockquote or table is a container — emit one sub-unit per
-            // line / row so each is individually editable.
+            // B2: a blockquote or table is a container — emit one raw source
+            // line per line in its source extent, so nested list lines inside
+            // a quote etc. are editable too.
             Block::Quote { children } => {
-                out.extend(quote_subunits(doc, idx, lines_of(body), children))
+                let lines = lines_of(body);
+                let units = quote_subunits(doc, idx, lines.clone(), children);
+                out.extend(container_line_edits(
+                    &lines,
+                    idx,
+                    BlockKind::QuoteLine,
+                    &units,
+                    true,
+                ));
             }
             Block::Table { header, rows, .. } => {
-                out.extend(table_subunits(doc, idx, lines_of(body), header, rows))
+                let lines = lines_of(body);
+                let units = table_subunits(doc, idx, lines.clone(), header, rows);
+                out.extend(container_line_edits(
+                    &lines,
+                    idx,
+                    BlockKind::TableRow,
+                    &units,
+                    false,
+                ));
             }
-            Block::ListItem { .. } | Block::Rule | Block::Html { .. } => {}
+            // Any other line-addressable root block (thematic break, raw HTML)
+            // is editable as raw source lines too, so the "any body line" rule
+            // holds. `BlockKind::Paragraph` here only drives the raw monospace
+            // field — sub_index > 0 makes serialization identity.
+            Block::Rule | Block::Html { .. } => {
+                let Some(range) = block.range(body) else {
+                    continue;
+                };
+                out.extend(line_edits_in_range(
+                    &lines_of(body),
+                    idx,
+                    BlockKind::Paragraph,
+                    range,
+                ));
+            }
+            Block::ListItem { .. } => {}
         }
+    }
+    out
+}
+
+/// Split a root block's source span into **one [`BlockEdit`] per source line**.
+///
+/// This is the "one source line = one edit field" rule for the Formatted view:
+/// every line inside the block (heading, paragraph, code, tight list) becomes
+/// its own edit, showing the **verbatim source line** (Markdown markers and
+/// inline syntax included). `sub_index > 0` makes [`splice`] use the identity
+/// serializer, so an edit replaces exactly that line and preserves the rest of
+/// the block byte-for-byte (including the user's heading `#`/`*`/`-` markers).
+fn line_edits_in_range(
+    lines: &[(usize, &str)],
+    root_idx: usize,
+    kind: BlockKind,
+    range: Range<usize>,
+) -> Vec<BlockEdit> {
+    let mut out = Vec::new();
+    for (li, (start, text)) in lines.iter().enumerate() {
+        if *start < range.start || *start >= range.end {
+            continue;
+        }
+        out.push(BlockEdit {
+            kind: kind.clone(),
+            plain_text: (*text).to_string(),
+            body_range: *start..end_of(lines, li),
+            root_idx,
+            sub_index: out.len() as u32 + 1,
+        });
+    }
+    out
+}
+
+/// Turn already-resolved container sub-units into **one raw line edit per
+/// source line in the container's extent** (so nested list lines, blank
+/// separators inside a loose list, table separator rows, etc. are editable
+/// too). `units` only supplies the first/last resolved line; `extend` lets a
+/// list / quote grow downward over continuation lines (indented, another list
+/// marker, or another `>` line) so nested content is included.
+fn container_line_edits(
+    lines: &[(usize, &str)],
+    root_idx: usize,
+    kind: BlockKind,
+    units: &[BlockEdit],
+    extend: bool,
+) -> Vec<BlockEdit> {
+    let line_index = |start: usize| lines.iter().position(|(s, _)| *s == start);
+    let mut min = usize::MAX;
+    let mut max = 0usize;
+    for u in units {
+        if let Some(li) = line_index(u.body_range.start) {
+            min = min.min(li);
+            max = max.max(li);
+        }
+    }
+    if min == usize::MAX {
+        return Vec::new();
+    }
+    if extend {
+        while max + 1 < lines.len() {
+            let l = lines[max + 1].1;
+            let continuation = !l.trim().is_empty()
+                && (l.starts_with(' ')
+                    || l.starts_with('\t')
+                    || list_item_text_from_line(l).is_some()
+                    || l.trim_start().starts_with('>'));
+            if !continuation {
+                break;
+            }
+            max += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (li, (start, text)) in lines.iter().enumerate() {
+        if li < min || li > max {
+            continue;
+        }
+        out.push(BlockEdit {
+            kind: kind.clone(),
+            plain_text: (*text).to_string(),
+            body_range: *start..end_of(lines, li),
+            root_idx,
+            sub_index: out.len() as u32 + 1,
+        });
     }
     out
 }
@@ -529,90 +657,6 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
     None
 }
 
-/// BUG 3 (Enter = new block): the heading / paragraph edit field is a
-/// *multiline* `TextEdit`, so an Enter inserts a `\n` into the field and the
-/// whole field text (`before` + `\n` + `after`) is committed. This function
-/// turns that into a document edit: the current block keeps the *before* part
-/// and the *after* part becomes a NEW paragraph immediately after it.
-///
-/// Returns the re-spliced body. The branch decides whether a fresh block is
-/// *inserted* or the commit is a no-op re-serialize:
-/// - `next_is_empty_para == true` **and** `rest` is empty (a *bare* Enter):
-///   the existing trailing empty paragraph serves as the focus target — the
-///   current block just re-serializes to `first`, no new block is inserted.
-/// - Otherwise (content before AND after the Enter, or no trailing empty
-///   paragraph): a fresh paragraph (possibly empty, for a bare Enter without
-///   a trailing empty counterpart) is inserted right after the current block.
-///
-/// The caller gates the write on `new_body == body` (identity round-trip: a
-/// bare Enter on an unchanged block with an existing trailing empty paragraph
-/// leaves the body byte-identical) and decides the focus-repoint strategy
-/// independently (repoint iff `rest` was non-empty — see `commit_block`).
-pub fn split_paragraph(
-    body: &str,
-    edit: &BlockEdit,
-    first_line: &str,
-    rest: &str,
-    next_is_empty_para: bool,
-) -> String {
-    let first = first_line.trim_end().to_string();
-    let rest_nonempty = !rest.trim().is_empty();
-
-    // Branch A (bare Enter + a trailing empty paragraph is already present):
-    // there is no after-text to insert, and the existing empty paragraph can
-    // serve as the repointed focus — no new block is inserted. The current
-    // block just re-serializes to `first`.
-    //
-    // NOTE: Branch A MUST be gated on `rest` being empty. When the user typed
-    // content *after* the Enter (rest non-empty), that content must be
-    // carried into a NEW paragraph (Branch B), not silently dropped.
-    if next_is_empty_para && !rest_nonempty {
-        let mut e = edit.clone();
-        e.plain_text = first.clone();
-        let new_body = splice(body, &e);
-        return new_body;
-    }
-
-    // Branch B: insert a fresh paragraph (possibly empty for a bare Enter)
-    // immediately after the current block's source range. We splice at byte
-    // offsets so the layout depends on whether the consumed span (`body[range]`)
-    // carried its own trailing `\n`. Two blocks need exactly one blank line
-    // between them: `[before] \n \n [after]`. When the span carried a trailing
-    // `\n`, that byte *replaces* its role in the suffix, so we still need to
-    // add the blank separator; when the span did NOT, the separator is the
-    // first `\n` we add.
-    //
-    // Layout (both cases):
-    //   [prefix] [before] \n \n [after] [\n-if-span-trailing-nl] [suffix]
-    // Where `[suffix]` is `body[range.end..]` and begins either at the
-    // paragraph's own trailing blank line (span had no trailing \n) or at
-    // the *next* line (span carried its own trailing \n).
-    let before_md = serialize_block(&edit.kind, &first);
-    let after_md = if rest.trim().is_empty() {
-        String::new()
-    } else {
-        serialize_block(&BlockKind::Paragraph, rest)
-    };
-    let span = &body[edit.body_range.clone()];
-    let had_trailing_nl = span.ends_with('\n');
-    let mut new_body = String::with_capacity(body.len() + after_md.len() + 6);
-    new_body.push_str(&body[..edit.body_range.start]);
-    new_body.push_str(&before_md);
-    new_body.push('\n'); // terminates the before-block's last line
-    new_body.push('\n'); // the blank-line separator (keeps the two blocks
-                         // distinct in the IR; this blank line is what the
-                         // parser picks up as the new empty paragraph on a
-                         // bare Enter)
-    new_body.push_str(&after_md);
-    if had_trailing_nl {
-        new_body.push('\n'); // restore the span's own trailing terminator
-                             // so the suffix (which begins at the NEXT line after the span)
-                             // still reads as a separate block.
-    }
-    new_body.push_str(&body[edit.body_range.end..]);
-    new_body
-}
-
 /// Rebuild a block's Markdown from its kind and plain content. The result ends
 /// with **no** trailing newline (the caller — [`splice`] — re-attaches the
 /// line terminator if the original span carried one).
@@ -707,6 +751,38 @@ pub fn serialize_sub(_edit: &BlockEdit, plain_text: &str) -> String {
     plain_text.trim_end_matches('\n').to_string()
 }
 
+/// Toggle the task marker on a **raw source line** (`- [ ] item`,
+/// `1. [x] item`), returning the rewritten line or `None` when the line has no
+/// toggleable checkbox.
+///
+/// This backs the read-mode checklist's clickable boxes now that a tight list
+/// is represented as one edit per source line (so there is no whole-list
+/// `BlockEdit` to rewrite).
+pub(crate) fn toggle_task_in_source_line(line: &str) -> Option<String> {
+    // `list_item_text_from_line` returns the suffix *after* the bullet /
+    // ordered prefix and the `[c] ` task marker. Because it borrows a suffix
+    // of `line`, the marker starts at `line.len() - after.len() - 4`.
+    let after = list_item_text_from_line(line)?;
+    let marker_start = line.len().checked_sub(after.len())?.checked_sub(4)?;
+    let b = line.as_bytes();
+    if b.get(marker_start) != Some(&b'[')
+        || b.get(marker_start + 2) != Some(&b']')
+        || b.get(marker_start + 3) != Some(&b' ')
+    {
+        return None;
+    }
+    let c = b[marker_start + 1] as char;
+    let toggled = super::md::toggle_task(c);
+    if toggled == c {
+        return None; // special (display-only) marker: nothing to toggle.
+    }
+    let mut out = line.to_string();
+    let mut buf = [0u8; 4];
+    let toggled = toggled.encode_utf8(&mut buf);
+    out.replace_range(marker_start + 1..marker_start + 2, toggled);
+    Some(out)
+}
+
 /// Replace `edit.body_range` in `body` with [`serialize_block`] of `edit`.
 ///
 /// The span that [`super::md::Block::range`] produces includes the block's own
@@ -746,11 +822,54 @@ mod tests {
     use super::super::md::parse;
     use super::*;
 
+    /// One source line = one edit field: every non-frontmatter body line
+    /// (headings, multi-line paragraphs, code, rules, HTML, lists) is covered
+    /// exactly once by a raw-source edit.
+    #[test]
+    fn every_body_line_is_one_raw_edit() {
+        let body = "# Title\n\nline one\nline two\n\n---\n\n<div>\nraw html\n</div>\n\n- item\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let mut seen: Vec<&str> = edits.iter().map(|e| e.plain_text.as_str()).collect();
+        seen.sort_unstable();
+        let mut expected: Vec<&str> = vec![
+            "# Title", "line one", "line two", "---", "<div>", "raw html", "</div>", "- item",
+        ];
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+        for e in &edits {
+            assert!(e.sub_index > 0, "line edits are sub-indexed: {e:?}");
+            assert_eq!(
+                splice(body, e),
+                body,
+                "identity splice for {:?}",
+                e.plain_text
+            );
+        }
+    }
+
+    /// `toggle_task_in_source_line` flips only the checkbox char, preserving
+    /// the bullet / ordered prefix and the rest of the line.
+    #[test]
+    fn toggle_task_in_raw_line() {
+        assert_eq!(
+            toggle_task_in_source_line("- [ ] todo").as_deref(),
+            Some("- [x] todo")
+        );
+        assert_eq!(
+            toggle_task_in_source_line("2. [x] done").as_deref(),
+            Some("2. [ ] done")
+        );
+        assert_eq!(toggle_task_in_source_line("- [i] special"), None);
+        assert_eq!(toggle_task_in_source_line("- plain"), None);
+        assert_eq!(toggle_task_in_source_line("not a list"), None);
+    }
+
     /// §8.6 identity round-trip: splicing a block back with its *own* content
     /// must reproduce the body byte-for-byte (a save with no effective edit).
     ///
     /// Marker-free bodies round-trip exactly; inline-marked-up paragraphs are
-    /// the §8.3 escape-hatch case (see `paragraph_inline_markers_hidden`).
+    /// the §8.3 escape-hatch case (see `paragraph_line_edit_keeps_inline_markers`).
     #[test]
     fn identity_roundtrip_heading_paragraph_code() {
         let body =
@@ -762,94 +881,23 @@ mod tests {
         }
     }
 
-    /// §8.3: inline markers are *hidden* in the Formatted view, so a
-    /// marker-bearing paragraph's plain text is its marker-stripped content.
-    /// Re-serializing that (an "identity" edit here) normalizes the source to
-    /// the marker-free form — the Raw view is the escape hatch. The bytes
-    /// *outside* the block are still isolated.
+    /// One-line-per-field (C1): the paragraph's edit field shows the
+    /// **verbatim source line**, inline markers included, and an identity
+    /// splice leaves the source byte-identical (so editing preserves
+    /// `code` / `**bold**` instead of stripping them).
     #[test]
-    fn paragraph_inline_markers_hidden() {
+    fn paragraph_line_edit_keeps_inline_markers() {
         let body = "# T\n\nA plain paragraph that mentions `code` and **bold**.\n\nend";
         let doc = parse(body);
         let para = splicible_root_blocks(&doc, body)
             .into_iter()
             .find(|e| matches!(e.kind, BlockKind::Paragraph))
-            .expect("a paragraph");
-        // Markers are stripped from the user-visible plain text.
+            .expect("a paragraph line");
         assert_eq!(
             para.plain_text,
-            "A plain paragraph that mentions code and bold."
+            "A plain paragraph that mentions `code` and **bold**."
         );
-        let out = splice(body, &para);
-        // Surrounding bytes untouched; the block itself is the normalized form.
-        assert_eq!(
-            out,
-            "# T\n\nA plain paragraph that mentions code and bold.\n\nend"
-        );
-    }
-
-    /// Resolve a paragraph's splicable entry (the only one in the body) for
-    /// the `split_paragraph` tests below.
-    fn para_in(body: &str) -> BlockEdit {
-        let doc = parse(body);
-        splicible_root_blocks(&doc, body)
-            .into_iter()
-            .find(|e| matches!(e.kind, BlockKind::Paragraph))
-            .expect("a paragraph")
-    }
-
-    /// BUG 3: a bare Enter (unchanged before-part, blank after-part) where an
-    /// existing trailing empty paragraph already serves as the target — the
-    /// body must be byte-identical (no duplicate inserted); the caller decides
-    /// the focus-repoint independently.
-    #[test]
-    fn split_paragraph_bare_enter_identity_repoints() {
-        let body = "# T\n\nhello world\n\nend";
-        let edit = para_in(body);
-        let out = split_paragraph(body, &edit, "hello world", "", true);
-        assert_eq!(out, body, "body must be byte-identical (no duplicate)");
-    }
-
-    /// BUG 3 (regression for the identity-branch over-broaden): when the
-    /// before-part is *unchanged* (`first == the block's current plain text`)
-    /// but the after-part is non-empty, the split MUST still create the new
-    /// block. Without the `rest.trim().is_empty()` guard this collapses into a
-    /// plain edit and the new block is silently dropped.
-    #[test]
-    fn split_paragraph_unchanged_first_nonempty_rest_splits() {
-        let body = "# T\n\nhello world\n\nend";
-        let edit = para_in(body);
-        // `first` == the block's own text, but `rest` carries new content.
-        let out = split_paragraph(body, &edit, "hello world", "typed after enter", false);
-        // The block keeps `first`, the after-part is a new paragraph after it.
-        assert_eq!(out, "# T\n\nhello world\n\ntyped after enter\n\nend");
-    }
-
-    /// BUG 3: a changed before-part + a non-empty after-part splits; the block
-    /// holds the before-text and the after-text becomes a new block.
-    #[test]
-    fn split_paragraph_general_split() {
-        let body = "# T\n\nhello world\n\nend";
-        let edit = para_in(body);
-        let out = split_paragraph(body, &edit, "hello", "the rest", false);
-        assert_eq!(out, "# T\n\nhello\n\nthe rest\n\nend");
-    }
-
-    /// BUG 3: when the following splicable block is *already* an empty
-    /// paragraph (a freshly created page), a bare Enter does NOT create a
-    /// duplicate — the body is unchanged (no insertion).
-    #[test]
-    fn split_paragraph_empty_following_para_needs_no_duplicate() {
-        // The heading is followed by a blank line = an empty paragraph block.
-        let body = "# T\n\n";
-        let doc = parse(body);
-        let heading = splicible_root_blocks(&doc, body)
-            .into_iter()
-            .find(|e| matches!(e.kind, BlockKind::Heading(1)))
-            .expect("an h1");
-        let out = split_paragraph(body, &heading, "T", "", true);
-        // No duplicate: the body is unchanged (just the heading, still `T`).
-        assert_eq!(out, "# T\n\n");
+        assert_eq!(splice(body, &para), body);
     }
 
     /// §8.6 identity round-trip, indented (non-fenced) code block.
@@ -880,7 +928,7 @@ mod tests {
         let r = heading.body_range.clone();
 
         let mut edit = heading.clone();
-        edit.plain_text = "New heading".to_string();
+        edit.plain_text = "# New heading".to_string();
         let out = splice(body, &edit);
 
         // Everything before and after the spliced range is byte-identical.
@@ -925,43 +973,46 @@ mod tests {
         let doc = parse(body);
         let a = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::Heading(1)) && e.plain_text == "A")
+            .find(|e| matches!(&e.kind, BlockKind::Heading(1)) && e.plain_text == "# A")
             .expect("h1 A");
         let mut edit = a;
-        edit.plain_text = "Az".to_string();
+        edit.plain_text = "# Az".to_string();
         assert_eq!(splice(body, &edit), "# Az\n\n### Sub\n\n# D");
     }
 
-    /// A fenced code edit replaces the inner content and keeps the fence.
+    /// A fenced code line edit replaces only that source line and keeps the
+    /// fences (` ```rust ` / ` ``` `) untouched.
     #[test]
-    fn code_fenced_edit() {
+    fn code_fenced_line_edit() {
         let body = "```rust\nfn old() {}\n```";
         let doc = parse(body);
         let code = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::Code { fenced: true, .. }))
-            .expect("a fenced code block");
+            .find(|e| e.plain_text == "fn old() {}")
+            .expect("the code content line");
         let mut edit = code;
         edit.plain_text = "fn new() { let x = 2; }".to_string();
         assert_eq!(splice(body, &edit), "```rust\nfn new() { let x = 2; }\n```");
     }
 
-    /// A multi-line fenced code edit (the indented body must be preserved
-    /// verbatim, not re-indented).
+    /// A fenced code block is split into **one edit per source line** (fence,
+    /// content lines, closing fence), each showing its raw source.
     #[test]
-    fn code_fenced_multiline_body_preserved() {
+    fn code_fenced_splits_into_source_lines() {
         let body = "```rust\nfn main() {\n    let x = 1;\n}\n```";
         let doc = parse(body);
-        let code = splicible_root_blocks(&doc, body)
+        let code: Vec<BlockEdit> = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::Code { fenced: true, .. }))
-            .expect("a fenced code block");
-        let mut edit = code;
-        edit.plain_text = "fn main() {\n    let y = 2;\n}".to_string();
+            .filter(|e| matches!(e.kind, BlockKind::Code { fenced: true, .. }))
+            .collect();
+        let texts: Vec<&str> = code.iter().map(|e| e.plain_text.as_str()).collect();
         assert_eq!(
-            splice(body, &edit),
-            "```rust\nfn main() {\n    let y = 2;\n}\n```"
+            texts,
+            ["```rust", "fn main() {", "    let x = 1;", "}", "```"]
         );
+        for e in &code {
+            assert_eq!(splice(body, e), body, "identity line splice changed bytes");
+        }
     }
 
     /// `splice` is a pure no-op for a malformed (out-of-range) block.
@@ -989,65 +1040,66 @@ mod tests {
         let doc = parse(body);
         let sec = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::Heading(2)) && e.plain_text == "Section")
+            .find(|e| matches!(&e.kind, BlockKind::Heading(2)) && e.plain_text == "## Section")
             .expect("h2 Section");
         let mut edit = sec;
-        edit.plain_text = "Renamed".to_string();
+        edit.plain_text = "## Renamed".to_string();
         assert_eq!(splice(body, &edit), "## Renamed\ncontent here\n\n## Next");
     }
 
-    /// §8.6 identity round-trip: splicing a *simple tight list* back with its
-    /// own content reproduces the body byte-for-byte (a save with no effective
-    /// edit).
+    /// §8.6 identity round-trip: a *simple tight list* splits into one raw
+    /// source-line edit per item, and splicing each back is byte-identical.
     #[test]
     fn identity_roundtrip_tight_bullet_list() {
         let body = "- one\n- two\n- three";
         let doc = parse(body);
-        let list = splicible_root_blocks(&doc, body)
+        let list: Vec<BlockEdit> = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::List { .. }))
-            .expect("a splicable list");
-        assert_eq!(list.plain_text, "one\ntwo\nthree");
-        assert_eq!(splice(body, &list), body);
+            .filter(|e| matches!(&e.kind, BlockKind::List { .. }))
+            .collect();
+        let texts: Vec<&str> = list.iter().map(|e| e.plain_text.as_str()).collect();
+        assert_eq!(texts, ["- one", "- two", "- three"]);
+        for e in &list {
+            assert_eq!(splice(body, e), body);
+        }
     }
 
-    /// §8.6 identity round-trip for an ordered list (re-numbering from the
-    /// original `start`).
+    /// §8.6 identity round-trip for an ordered list (one raw line per item).
     #[test]
     fn identity_roundtrip_tight_ordered_list() {
         let body = "1. first\n2. second\n3. third";
         let doc = parse(body);
-        let list = splicible_root_blocks(&doc, body)
+        let list: Vec<BlockEdit> = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::List { .. }))
-            .expect("a splicable list");
-        assert_eq!(splice(body, &list), body);
+            .filter(|e| matches!(&e.kind, BlockKind::List { .. }))
+            .collect();
+        assert_eq!(list.len(), 3, "one edit per source line");
+        for e in &list {
+            assert_eq!(splice(body, e), body);
+        }
     }
 
-    /// §8.6 span isolation: editing a list (changing an item and appending a
-    /// new line via Enter) leaves every byte outside the list span alone and
-    /// re-emits the whole list with the user's new plain content.
+    /// §8.6 span isolation: editing one list item's raw source line changes
+    /// only that line and leaves every byte outside it alone.
     #[test]
-    fn list_edit_spans_isolated_and_appends_items() {
+    fn list_line_edit_spans_isolated() {
         let body = "# T\n\n- one\n- two\n\nend";
         let doc = parse(body);
-        let list = splicible_root_blocks(&doc, body)
+        let item = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::List { .. }))
-            .expect("a splicable list");
-        let r = list.body_range.clone();
-        let mut edit = list;
-        // The user tweaked "two" and hit Enter to start a new item.
-        edit.plain_text = "one\ntwo-tweaked\nthree-new".to_string();
+            .find(|e| e.plain_text == "- two")
+            .expect("the second list line");
+        let r = item.body_range.clone();
+        let mut edit = item;
+        edit.plain_text = "- two-tweaked".to_string();
         let out = splice(body, &edit);
         assert!(out.starts_with(&body[..r.start]), "prefix changed");
         assert!(out.ends_with(&body[r.end..]), "suffix changed");
-        assert_eq!(out, "# T\n\n- one\n- two-tweaked\n- three-new\n\nend");
+        assert_eq!(out, "# T\n\n- one\n- two-tweaked\n\nend");
     }
 
-    /// A list item carrying *inline markers* (e.g. a link) is still resolved:
-    /// the source line's marker-bearing text compares marker-stripped against
-    /// the IR's plain text (the same escape as in the paragraph case).
+    /// A list item carrying *inline markers* (e.g. a link) keeps the verbatim
+    /// raw line in its edit field, so editing preserves the link.
     #[test]
     fn list_with_marker_links_still_resolves() {
         let body = "- [a link](https://x.y)\n- plain";
@@ -1055,26 +1107,27 @@ mod tests {
         let list = splicible_root_blocks(&doc, body)
             .into_iter()
             .find(|e| matches!(&e.kind, BlockKind::List { .. }))
-            .expect("a splicable list");
-        assert_eq!(list.plain_text, "a link\nplain");
+            .expect("a list line");
+        assert_eq!(list.plain_text, "- [a link](https://x.y)");
+        assert_eq!(splice(body, &list), body);
     }
 
     /// §8.6 identity round-trip (BUG 2 / B1): a *task* list (checklist) is
-    /// splicable — items with `task: Some` are accepted. Splicing it back with
-    /// its own content must reproduce the body byte-for-byte, including the
-    /// `- [ ]` / `- [x]` checkbox prefixes.
+    /// splicable — one raw source line per item, checkbox prefix included, and
+    /// every line splices back byte-for-byte.
     #[test]
     fn task_lists_roundtrip() {
         let body = "# T\n\n- [ ] todo\n- [x] done\n\nend";
         let doc = parse(body);
-        let list = splicible_root_blocks(&doc, body)
+        let list: Vec<BlockEdit> = splicible_root_blocks(&doc, body)
             .into_iter()
-            .find(|e| matches!(&e.kind, BlockKind::List { .. }))
-            .expect("a splicable checklist");
-        // The checkbox markers are hidden in the plain text, but the states
-        // are carried so the round-trip is faithful.
-        assert_eq!(list.plain_text, "todo\ndone");
-        assert_eq!(splice(body, &list), body);
+            .filter(|e| matches!(&e.kind, BlockKind::List { .. }))
+            .collect();
+        let texts: Vec<&str> = list.iter().map(|e| e.plain_text.as_str()).collect();
+        assert_eq!(texts, ["- [ ] todo", "- [x] done"]);
+        for e in &list {
+            assert_eq!(splice(body, e), body);
+        }
     }
 
     /// BUG 2: serializing a checklist edit that *toggles* an item (and adds a
@@ -1327,8 +1380,9 @@ mod tests {
         );
     }
 
-    /// §8.6 identity: a two-column table (header + 2 body rows) resolves to
-    /// three `TableRow` sub-units; each splices back byte-for-byte.
+    /// §8.6 identity: a two-column table (header + separator + 2 body rows)
+    /// resolves to one `TableRow` edit per source line; each splices back
+    /// byte-for-byte.
     #[test]
     fn identity_roundtrip_table_subunits() {
         let body = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
@@ -1336,8 +1390,8 @@ mod tests {
         let edits = splicible_root_blocks(&doc, body);
         assert_eq!(
             edits.len(),
-            3,
-            "expected 3 TableRow sub-units (header + 2 body); got {:?}",
+            4,
+            "expected 4 TableRow line edits (header + separator + 2 body); got {:?}",
             edits
         );
         for e in &edits {
@@ -1378,8 +1432,9 @@ mod tests {
         assert!(!out.contains("Alice"), "old row should be gone: {:?}", out);
     }
 
-    /// A *loose* list (`- one\n\n- two`) is no longer read-only under B2 —
-    /// each item resolves as its own `ListItem` sub-unit, editable in place.
+    /// A *loose* list (`- one\n\n- two`) is editable in place: every source
+    /// line in its extent (items **and** the blank separators) is a raw line
+    /// edit, so Up/Down never skips a line.
     #[test]
     fn loose_list_items_are_editable() {
         let body = "- item one\n\n- item two\n\n- item three\n";
@@ -1391,11 +1446,15 @@ mod tests {
             .collect();
         assert_eq!(
             items.len(),
-            3,
-            "expected 3 ListItem sub-units for 3 loose items; got {:?}",
+            5,
+            "3 items + 2 blank separators; got {:?}",
             edits
         );
-        for e in &items {
+        assert!(
+            items.iter().any(|e| e.plain_text.is_empty()),
+            "blank lines editable"
+        );
+        for e in items.iter().filter(|e| !e.plain_text.is_empty()) {
             assert!(e.sub_index > 0, "sub_index must be > 0");
             // C1: `plain_text` is the verbatim source line (bullet + content),
             // which `splice` writes back identity — assert the bullet survived
@@ -1405,6 +1464,9 @@ mod tests {
                 "plain_text should carry the verbatim bullet line; got {:?}",
                 e.plain_text
             );
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
+        }
+        for e in &items {
             assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
         }
     }
