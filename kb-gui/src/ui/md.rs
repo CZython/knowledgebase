@@ -406,6 +406,86 @@ pub fn run_end_index(lines: &[(usize, &str)], i: usize) -> usize {
     j
 }
 
+/// True for the Unicode characters that practically only appear in
+/// box-drawing / block diagrams. Used to keep ASCII-art runs together.
+fn is_art_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2500}'..='\u{257F}' // box drawing
+            | '\u{2580}'..='\u{259F}' // block elements
+            | '\u{25A0}'..='\u{25FF}' // geometric shapes (◄ ▼ …)
+    )
+}
+
+/// True if `text` looks like a box diagram / ASCII art (contains at least one
+/// box-drawing, block, or geometric-shape character).
+pub(crate) fn looks_like_ascii_art(text: &str) -> bool {
+    text.chars().any(is_art_char)
+}
+
+fn is_art_line(line: &str) -> bool {
+    !line.trim().is_empty() && line.chars().any(is_art_char)
+}
+
+/// Guard ASCII-art runs from CommonMark's indented-code rules.
+///
+/// A diagram drawn in a paragraph often has lines indented far enough to
+/// start an *indented code block*, but a single line at column 0 ends that
+/// block. CommonMark then splits one picture into a `Code` block followed by
+/// a `Paragraph`, and the parts render in different fonts/containers (and the
+/// paragraph loses its indentation). Wrap each contiguous run of art lines in
+/// a fence so the whole picture is parsed as one preformatted code block.
+///
+/// Only lines containing box/block/geometric characters are considered, and
+/// runs inside an existing fenced block are left untouched — so ordinary
+/// prose, lists, and GFM tables are unaffected.
+fn fence_ascii_art(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut in_fence = false;
+    let mut in_art = false;
+
+    for line in md.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+
+        if is_fence {
+            if in_art {
+                close_art(&mut out);
+                in_art = false;
+            }
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+
+        if !in_fence && is_art_line(line) {
+            if !in_art {
+                out.push_str("```\n");
+                in_art = true;
+            }
+            out.push_str(line);
+        } else {
+            if in_art {
+                close_art(&mut out);
+                in_art = false;
+            }
+            out.push_str(line);
+        }
+    }
+
+    if in_art {
+        close_art(&mut out);
+    }
+    out
+}
+
+fn close_art(out: &mut String) {
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("```\n");
+}
+
 /// Line-index of the first line of a `Code` block by content anchor: the
 /// opening fence carrying the language tag (fenced), or the first source line
 /// whose trimmed content equals the block's first line (indented).
@@ -525,7 +605,8 @@ fn rewrite_wikilinks(s: &str) -> String {
 /// Enables GFM extras (tables, strikethrough, task lists). CommonMark is
 /// the base dialect.
 pub fn parse(md: &str) -> Doc {
-    let md = rewrite_wikilinks(md);
+    let md = fence_ascii_art(md);
+    let md = rewrite_wikilinks(&md);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -975,6 +1056,47 @@ mod tests {
             }
             other => panic!("expected list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ascii_art_run_is_one_code_block() {
+        let body = "Intro\n\n          ┌───┐\n          │ x │\n◄─────────┴───┘\n\nOutro";
+        let d = parse(body);
+        let codes: Vec<_> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Code { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 1, "one preformatted block: {codes:?}");
+        assert!(codes[0].contains("┌───┐"), "{:?}", codes[0]);
+        assert!(codes[0].contains("◄─────────┴───┘"), "{:?}", codes[0]);
+        assert_eq!(codes[0].lines().count(), 3);
+        assert!(d.blocks.iter().any(|b| matches!(
+            b,
+            Block::Paragraph { inlines } if flat_text(inlines) == "Intro"
+        )));
+        assert!(d.blocks.iter().any(|b| matches!(
+            b,
+            Block::Paragraph { inlines } if flat_text(inlines) == "Outro"
+        )));
+    }
+
+    #[test]
+    fn fenced_ascii_art_is_not_refenced() {
+        let d = parse("```\n┌───┐\n└───┘\n```");
+        let codes: Vec<_> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Code { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 1, "{codes:?}");
+        assert_eq!(codes[0], "┌───┐\n└───┘\n");
     }
 
     #[test]
