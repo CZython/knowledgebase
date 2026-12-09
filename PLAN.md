@@ -468,6 +468,9 @@ and takes the shared write flags below.
 ```
 kb toc <file> [--json]
     # outline only: ref / level / title per section; --json = {"file":…,"sections":[…]}
+    # a well-formed frontmatter frame is listed first as the synthetic
+    # `ref fm` row (level 0, delimiters included); pure byte op — works on
+    # any Markdown file, whether or not it is indexed as a page.
 
 kb show <file> [REF] [--body|--full] [--json] [--etag]
     # no REF → whole file; REF → scoped section (own body by default, --full

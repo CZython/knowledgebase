@@ -1,36 +1,93 @@
 use crate::*;
 
+/// The synthetic ToC row for an optional frontmatter frame. Mirrors the
+/// `Section` metrics (`start_line` is 0-based, `end_line` exclusive, byte
+/// spans half-open) so the outline stays a uniform table:
+///
+/// * `lines` / `chars` — the whole `---`-delimited block, both delimiters
+///   included (exactly what `kb show <file> fm` returns).
+/// * `body_lines` / `body_chars` — the *interior* between the delimiters
+///   (the fields themselves, delimiters excluded).
+struct FmRow {
+    start_line: usize,
+    end_line: usize,
+    start: usize,
+    end: usize,
+    own_start: usize,
+    own_end_line: usize,
+    own_end: usize,
+}
+
+/// Build the frontmatter outline row if the file has a well-formed frame.
+///
+/// Works on *any* markdown file — this is a pure parse over the bytes, with
+/// no DB lookup, so `kb toc` is equally usable on a page and on a stray
+/// `notes.md` that was never indexed.
+fn fm_row(data: &[u8]) -> Option<FmRow> {
+    let f = fm::find_fm(data)?;
+    let lines = lines_of_str(data);
+    let line_start = |n: usize| -> usize { lines.iter().take(n).map(String::len).sum() };
+    let start = line_start(f.open_line);
+    let end = line_start(f.close_line + 1);
+    let own_start = start + lines.get(f.open_line).map(String::len).unwrap_or(0);
+    let own_end = end.saturating_sub(lines.get(f.close_line).map(String::len).unwrap_or(0));
+    Some(FmRow {
+        start_line: f.open_line,
+        end_line: f.close_line + 1,
+        start,
+        end,
+        own_start,
+        own_end_line: f.close_line,
+        own_end,
+    })
+}
+
 pub(crate) fn cmd_toc(file: &Path, json: bool) -> Kb {
     let data = read_file(file)?;
+    let fm = fm_row(&data);
     let doc = Doc::new(data);
     if json {
-        let secs: Vec<String> = doc
-            .sections
-            .iter()
-            .map(|s| {
-                format!(
-                    "{{\"ref\":{},\"level\":{},\"title\":{},\"line\":{},\"lines\":{},\"chars\":{},\"body_lines\":{},\"body_chars\":{}}}",
-                    jstr(&s.ref_),
-                    s.level,
-                    jstr(&s.title),
-                    s.start_line + 1,
-                    s.end_line.saturating_sub(s.start_line),
-                    s.end.saturating_sub(s.start),
-                    s.own_end_line.saturating_sub(s.start_line),
-                    s.own_end.saturating_sub(s.start)
-                )
-            })
-            .collect();
+        let mut rows: Vec<String> = Vec::with_capacity(doc.sections.len() + 1);
+        if let Some(f) = &fm {
+            rows.push(format!(
+                "{{\"ref\":\"fm\",\"level\":0,\"title\":\"frontmatter\",\"line\":{},\"lines\":{},\"chars\":{},\"body_lines\":{},\"body_chars\":{}}}",
+                f.start_line + 1,
+                f.end_line.saturating_sub(f.start_line),
+                f.end.saturating_sub(f.start),
+                f.own_end_line.saturating_sub(f.start_line + 1),
+                f.own_end.saturating_sub(f.own_start)
+            ));
+        }
+        rows.extend(doc.sections.iter().map(|s| {
+            format!(
+                "{{\"ref\":{},\"level\":{},\"title\":{},\"line\":{},\"lines\":{},\"chars\":{},\"body_lines\":{},\"body_chars\":{}}}",
+                jstr(&s.ref_),
+                s.level,
+                jstr(&s.title),
+                s.start_line + 1,
+                s.end_line.saturating_sub(s.start_line),
+                s.end.saturating_sub(s.start),
+                s.own_end_line.saturating_sub(s.start_line),
+                s.own_end.saturating_sub(s.start)
+            )
+        }));
         println!(
             "{{\"file\":{},\"sections\":[{}]}}",
             jstr(&file.display().to_string()),
-            secs.join(",")
+            rows.join(",")
         );
         return Ok(EXIT_OK);
     }
-    if doc.sections.is_empty() {
+    if fm.is_none() && doc.sections.is_empty() {
         println!("{}: (no sections)", file.display());
         return Ok(EXIT_OK);
+    }
+    if let Some(f) = &fm {
+        println!(
+            "frontmatter   ref fm  (level 0)  [{} lines, {} chars]",
+            f.end_line.saturating_sub(f.start_line),
+            f.end.saturating_sub(f.start)
+        );
     }
     for s in &doc.sections {
         let indent = "  ".repeat((s.level.saturating_sub(1)) as usize);

@@ -125,7 +125,7 @@ kb search "~foo ~bar"                       # OR
 kb search "\"exact phrase\""               # phrase
 
 # 5. Inspect one page.
-kb toc notes.md                            # outline only (agent-friendly)
+kb toc notes.md                            # outline only (agent-friendly; lists frontmatter + sections)
 kb show notes.md 3.2 --body                # body of section 3.2 (up to first subsection)
 kb show notes.md 3.2 --full                # body + all subsections
 kb show notes.md 3.2 --etag                # FNV-1a 64 etag (16 hex chars)

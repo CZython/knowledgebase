@@ -232,6 +232,8 @@ pub(crate) struct TextSource {
 pub(crate) enum Cmd {
     // ==================== single-file namespace (M6) ====================
     /// Outline of a file: the section tree (ref / level / title), agent-friendly.
+    /// A well-formed frontmatter frame is listed first as the synthetic
+    /// `ref fm` row; works on any Markdown file, indexed as a page or not.
     Toc {
         file: PathBuf,
         /// Emit a JSON envelope instead of the text outline.

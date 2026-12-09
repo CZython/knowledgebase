@@ -102,6 +102,46 @@ fn toc_json_is_well_formed_envelope() {
     assert!(out.contains("\"chars\":"), "chars field present: {out}");
     assert!(out.contains("\"body_lines\":"), "body_lines present: {out}");
     assert!(out.contains("\"body_chars\":"), "body_chars present: {out}");
+    // No frontmatter on this file → no synthetic `fm` row.
+    assert!(!out.contains("\"ref\":\"fm\""), "unexpected fm row: {out}");
+}
+
+#[test]
+fn toc_lists_frontmatter_when_present() {
+    let f = temp_md(
+        "tocfm",
+        "---\ntype: note\ntitle: Doc\ntags:\n  - a\n---\n# Root\n\n## Alpha\nbody\n",
+    );
+    // Text outline: the frontmatter row precedes the heading tree.
+    let (code, out, _) = run(&["toc", f.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let fm_pos = out.find("frontmatter").expect("frontmatter row missing");
+    let root_pos = out.find("Root").unwrap();
+    assert!(fm_pos < root_pos, "frontmatter must come first: {out}");
+    assert!(out.contains("ref fm"), "fm ref missing: {out}");
+
+    // JSON: one synthetic row with ref "fm", level 0, delimiters included.
+    let (code, out, _) = run(&["toc", f.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    let out = out.trim();
+    assert!(out.contains("\"ref\":\"fm\""), "fm row missing: {out}");
+    assert!(
+        out.contains("\"title\":\"frontmatter\""),
+        "fm title missing: {out}"
+    );
+    // `---` opener + 4 field lines + `---` closer = 6 lines.
+    assert!(out.contains("\"lines\":6"), "fm line span wrong: {out}");
+}
+
+#[test]
+fn toc_works_on_unindexed_markdown_file() {
+    // Not added to any root / never indexed — `toc` is a pure byte op, so it
+    // must still outline the file (frontmatter included).
+    let f = temp_md("tocunindexed", "---\ntype: note\n---\n# Only\n");
+    let (code, out, _) = run(&["toc", f.to_str().unwrap()]);
+    assert_eq!(code, 0, "toc on unindexed file failed: {out}");
+    assert!(out.contains("frontmatter"), "{out}");
+    assert!(out.contains("Only"), "{out}");
 }
 
 #[test]
