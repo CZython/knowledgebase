@@ -2,13 +2,16 @@
 //! launch target and at least one root exists.
 //!
 //! Layout: a centred `kb` heading, a search field that live-fires as you
-//! type (results shown inline below the field; a single hit auto-opens —
-//! see `App::fold_event`'s `Evt::SearchResults` rule), and a tight row of
-//! action buttons (Open existing page, Create new, Open Markdown file).
+//! type (results shown inline below the field), and a tight row of action
+//! buttons (Open existing page, Create new, Open Markdown file).
+//!
+//! Auto-open: *Enter* on the field arms the auto-open; the next single-hit
+//! result (Home only, not Cmd+K) opens. Multi-hit results leave the list
+//! open. Typing alone never auto-opens — re-querying disarms the flag.
 //!
 //! The `in-flight` + `q_match` machinery lives in `app.rs`
-//! (`home_search_query` / `home_search_pending` + `tick_home_search`); this
-//! module is pure paint + intent routing.
+//! (`home_search_query` / `home_search_pending` / `home_enter_open` +
+//! `tick_home_search`); this module is pure paint + intent routing.
 
 use eframe::egui;
 
@@ -49,23 +52,29 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
 
         // The search field. Bound to the shared query; `tick_home_search`
         // (run every frame from `App::ui`) turns the current text into a
-        // live `Cmd::Search`. A single-row result auto-opens in the fold.
+        // live `Cmd::Search`. Results land in `state.search.rows`.
         let width = ui.available_width().min(560.0);
         let mut local = query.clone();
         let resp = ui.add_sized(
             egui::vec2(width, 40.0),
             egui::TextEdit::singleline(&mut local)
                 .id_salt("home_search")
-                .hint_text("type a query, page title, tag, or uuid…")
+                .hint_text("type a query, page title, tag, or uuid — Enter to open")
                 .desired_width(width),
         );
         // Canonical egui pattern: a focused single-line field surrenders
         // focus on Enter-*press*, so detect the run on `lost_focus` + the
-        // Enter press. An explicit Enter opens the top hit if one is ready.
+        // Enter press. Explicit Enter arms the single-hit auto-open (the
+        // fold consumes it on the next landing); if the current result is
+        // already exactly one hit, open it in-frame so the keystroke feels
+        // immediate. Multi-hit results simply keep the list visible.
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             app.state_mut().search.query = local;
-            if let Some(abs) = app.state().search.rows.first().map(|h| h.abs_path.clone()) {
-                app.open_page(&abs);
+            app.set_home_enter_open(true);
+            if app.state().search.rows.len() == 1 {
+                if let Some(abs) = app.state().search.rows.first().map(|h| h.abs_path.clone()) {
+                    app.open_page(&abs);
+                }
             }
             return;
         }
