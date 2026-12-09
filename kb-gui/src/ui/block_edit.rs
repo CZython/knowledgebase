@@ -1,27 +1,21 @@
 //! WYSIWYG block-editing widgets for the Formatted view (PLAN-GUI §8, G4).
 //!
-//! **Read mode** (default, `wysiwyg_editing == None`): every block —
-//! splicable or not — renders as rich formatted text via
-//! [`render::paint_single`]. Splicable blocks (heading / paragraph / code)
-//! are wrapped in a `ui.scope` so their click response is detectable;
-//! clicking one enters **edit mode** for that block.
+//! **Read mode** (default, `wysiwyg_editing == None`): blocks render as rich
+//! formatted text via [`render::paint_single`] (checklists keep their clickable
+//! boxes). Every line-addressable body line — heading, paragraph, code, list
+//! item, thematic break, raw HTML — resolves to its own edit. Clicking a block
+//! selects its first source line; double-clicking opens it.
 //!
-//! **Edit mode** (`wysiwyg_editing == Some(pos)`): the block at that
-//! splicable-subset position renders as a `TextEdit`. The text is
-//! commit-on-keystroke via `splice`; clicking a different block switches
-//! the edit target. Non-splicable blocks always render read-only.
+//! **Edit mode** (`wysiwyg_editing == Some(pos)`): the open block becomes a
+//! stack of **one single-line raw-source field per source line** (frontmatter
+//! excluded). The active line is a `TextEdit` showing the verbatim Markdown
+//! (markers and inline syntax included), so editing never strips a heading,
+//! emphasis, or list marker. Text commits span-isolated on every keystroke via
+//! `splice`; each line round-trips byte-for-byte.
 //!
-//! **Enter = new block** (BUG 3). Headings render as a *multiline*
-//! `TextEdit` (the `singleline` field's Enter loses focus, which breaks the
-//! split flow). A newline in the committed text splits the block:
-//! - Heading `Title` + `\n` + `body` → the current heading becomes
-//!   `Title`, and a NEW paragraph (containing `body`) is created right
-//!   after. If the following splicable block is already an empty paragraph,
-//!   the split just moves the focus to that existing block — no duplicate.
-//! - Paragraphs split the same way (the before-part stays the paragraph,
-//!   the after-part becomes a new paragraph).
-//! - Lists / code keep the `\n` = new-item / new-line semantics the
-//!   `multiline` field already gives (a list item per line, code lines).
+//! **Up / Down** move the active source line (previous / next across the whole
+//! body, clamped at the ends). **Enter** commits and moves to the next source
+//! line; single-line fields never insert a newline. Escape closes + saves.
 //!
 //! Splicing only the smallest span keeps every other byte byte-identical
 //! (§8.6 span isolation). The frontmatter prefix is re-attached on commit.
@@ -31,7 +25,7 @@ use eframe::egui::Key;
 
 use super::md;
 use super::render;
-use super::splice::{splice, splicible_root_blocks, split_paragraph, BlockEdit, BlockKind};
+use super::splice::{splice, splicible_root_blocks, BlockEdit, BlockKind};
 use crate::app::App;
 use crate::state::OpenPageState;
 
@@ -135,7 +129,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     //
     // `wysiwyg_fields` borrows `app` for its duration; we immediately clone the
     // data we need into locals so the borrow ends before the loop calls
-    // `link_handler(app)` / `commit_block(app, …)` (which need `&mut app`).
+    // `link_handler(app)` / `commit(app, …)` (which need `&mut app`).
     let res = app.wysiwyg_fields(body);
     let prefix = res.prefix.clone();
     let md_body = res.md_body.clone();
@@ -221,75 +215,68 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         }
         edit_pos += sub_positions.len();
 
-        if sub_positions.iter().all(|&p| edits[p].sub_index > 0) {
-            // B2 container: per-sub-unit rendering (loose list / quote / table).
+        let first_pos = sub_positions[0];
+        let first_kind = &edits[first_pos].kind;
+        // Container sub-units (loose list item / quote line / table row) are
+        // always painted per-unit. Everything else is a *line-based* root
+        // block: each source line is its own edit field (C1), and read mode
+        // still rich-renders the whole block until one of its lines is opened.
+        let is_container = matches!(
+            first_kind,
+            BlockKind::ListItem | BlockKind::QuoteLine | BlockKind::TableRow
+        );
+        if is_container {
+            paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
+            continue;
+        }
+
+        let block_in_edit = editing.is_some_and(|e| sub_positions.contains(&e));
+
+        // B1: a tight List with ≥1 task item is a *checklist*: read mode shows
+        // the rich checklist with clickable boxes; clicking a box rewrites that
+        // item's raw source line in place.
+        if matches!(first_kind, BlockKind::List { .. }) && is_checklist(&doc, idx) && !block_in_edit
+        {
+            let out = {
+                let mut handler = link_handler(app);
+                render::paint_checklist(ui, &doc, idx, &mut handler)
+            };
+            if let Some(k) = out.toggled {
+                if let Some(&pos) = sub_positions.get(k) {
+                    commit_checklist_toggle_line(app, &prefix, &md_body, &edits[pos]);
+                }
+            }
+            if out.dbl_edit_requested {
+                open_editor(app, editing, first_pos);
+            } else if out.edit_requested {
+                select_line(app, editing, first_pos);
+            }
+            continue;
+        }
+
+        if block_in_edit {
+            // Edit mode: the whole block becomes a stack of one single-line
+            // raw-source field per source line. Only the active line is a
+            // `TextEdit`; the rest are monospace labels with click targets, so
+            // the user can retarget the editor by clicking any line and
+            // Up/Down walks the source line by line.
             paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
         } else {
-            // Root edit (sub_index == 0): heading / paragraph / code / tight list.
-            let flat_pos = sub_positions[0];
-            let edit = &edits[flat_pos];
-
-            // B1: a splicable List with ≥1 task item is a *checklist*.
-            if matches!(edit.kind, BlockKind::List { .. })
-                && is_checklist(&doc, idx)
-                && editing != Some(flat_pos)
-            {
-                let out = {
-                    let mut handler = link_handler(app);
-                    render::paint_checklist(ui, &doc, idx, &mut handler)
-                };
-                if let Some(k) = out.toggled {
-                    commit_checklist_toggle(app, &prefix, &md_body, edit, k);
-                }
-                // C0: a double-click on the item text opens the *list* editor;
-                // a single-click merely selects it. The checklist is one
-                // splicable block, so "editing that line" == entering edit mode
-                // for `flat_pos` (the whole-list raw-text field).
-                if out.dbl_edit_requested {
-                    if editing.is_some_and(|e| e != flat_pos) {
-                        close_editor_if_dirty(app);
-                    }
-                    let st = app.state_mut();
-                    st.wysiwyg_editing = Some(flat_pos);
-                    st.wysiwyg_selected = None;
-                    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
-                    st.wysiwyg_focus_grab = true;
-                } else if out.edit_requested {
-                    if editing.is_some_and(|e| e != flat_pos) {
-                        close_editor_if_dirty(app);
-                    }
-                    app.state_mut().wysiwyg_selected = Some(flat_pos);
-                }
-                continue;
-            }
-
-            if editing == Some(flat_pos) {
-                let pre_text = edit.plain_text.clone();
-                let mut text = pre_text.clone();
-                let salt: (usize, usize) = (idx, app.state().wysiwyg_split_gen);
-                paint_widget(ui, app, salt, &mut text, edit, flat_pos);
-                if text != pre_text {
-                    commit_block(app, &prefix, &md_body, &edits, flat_pos, edit, &text);
-                }
-                if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                    close_editor_if_dirty(app);
-                }
-            } else {
-                // READ MODE (C0): rich-render the block, wrap in a selection
-                // highlight Frame (if selected), and overlay a click target
-                // (single-click selects, double-click opens the editor).
-                let selected = app.state().wysiwyg_selected;
-                let frame = frame_for_selection(ui, selected, flat_pos);
-                let scope = frame.show(ui, |ui| {
-                    let mut handler = link_handler(app);
-                    render::paint_single_with(ui, &doc, idx, &mut handler);
-                });
-                let block_rect = scope.response.rect;
-                let clickable =
-                    line_interact(ui, app, block_rect, ("be_line", idx), flat_pos, editing);
-                if clickable.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
+            // READ MODE (C0): rich-render the block, wrap in a selection
+            // highlight Frame (if selected), and overlay a click target
+            // (single-click selects, double-click opens the *first* source
+            // line of the block; the rest are reachable with Up/Down).
+            let selected = app.state().wysiwyg_selected;
+            let frame = frame_for_selection(ui, selected, first_pos);
+            let scope = frame.show(ui, |ui| {
+                let mut handler = link_handler(app);
+                render::paint_single_with(ui, &doc, idx, &mut handler);
+            });
+            let block_rect = scope.response.rect;
+            let clickable =
+                line_interact(ui, app, block_rect, ("be_line", idx), first_pos, editing);
+            if clickable.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
     }
@@ -321,38 +308,50 @@ fn is_checklist(doc: &md::Doc, list_idx: usize) -> bool {
 }
 
 /// Commit a single-item checkbox toggle on a checklist. The user clicked the
-/// box on item `k`; we toggle its marker char (per `md::toggle_task`), splice
-/// the whole list back, and mark the page dirty.
-///
-/// The IR in `edit.kind` is `BlockKind::List { tasks, .. }`; `tasks[k]` is
-/// the marker char to toggle (or `None` if the item had no marker — in
-/// which case the click was on a non-task item and we no-op). Items past the
-/// original `tasks` count (new items added by the user) get the default
-/// `[ ]` marker on serialization, so they never reach this function.
-fn commit_checklist_toggle(app: &mut App, prefix: &str, md_body: &str, edit: &BlockEdit, k: usize) {
-    let mut new_kind = edit.kind.clone();
-    let BlockKind::List { tasks, .. } = &mut new_kind else {
+/// box on item `k`; the tight-list edit for that item is a **raw source line**
+/// (`- [ ] todo`), so we rewrite just that line's marker and splice it back.
+/// A line without a toggleable marker (plain item, or a display-only special
+/// marker like `[i]`) is a no-op.
+fn commit_checklist_toggle_line(app: &mut App, prefix: &str, md_body: &str, edit: &BlockEdit) {
+    let Some(toggled) = super::splice::toggle_task_in_source_line(&edit.plain_text) else {
         return;
     };
-    let Some(Some(c)) = tasks.get(k) else {
-        return;
-    };
-    let toggled = md::toggle_task(*c);
-    if toggled == *c {
-        return; // special marker: nothing to toggle.
+    commit(app, prefix, md_body, edit, &toggled);
+}
+
+/// C0: double-click entry point — close any *other* open editor, then open
+/// `flat_pos` with a fresh widget id and grab keyboard focus.
+fn open_editor(app: &mut App, editing: Option<usize>, flat_pos: usize) {
+    if editing.is_some_and(|e| e != flat_pos) {
+        close_editor_if_dirty(app);
     }
-    tasks[k] = Some(toggled);
-    let mut e = edit.clone();
-    e.kind = new_kind;
-    let new_md_body = splice(md_body, &e);
-    if new_md_body == *md_body {
-        return;
+    let st = app.state_mut();
+    st.wysiwyg_editing = Some(flat_pos);
+    st.wysiwyg_selected = None;
+    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+    st.wysiwyg_focus_grab = true;
+}
+
+/// Move the open editor to `flat_pos` **without** closing/saving: the page is
+/// already committed live on every keystroke, so line navigation should not hit
+/// disk. Bumps the widget id so the target field is fresh and grabs focus.
+fn retarget_editor(app: &mut App, flat_pos: usize) {
+    let st = app.state_mut();
+    st.wysiwyg_editing = Some(flat_pos);
+    st.wysiwyg_selected = None;
+    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
+    st.wysiwyg_focus_grab = true;
+}
+
+/// C0: single-click entry point — close any *other* open editor, then select
+/// (highlight) `flat_pos` without opening it.
+fn select_line(app: &mut App, editing: Option<usize>, flat_pos: usize) {
+    if editing.is_some_and(|e| e != flat_pos) {
+        close_editor_if_dirty(app);
     }
-    let new_body = format!("{prefix}{new_md_body}");
-    if let Some(slot) = app.state_mut().open_page.as_mut() {
-        slot.body = Some(new_body);
-    }
-    app.mark_unsaved();
+    let st = app.state_mut();
+    st.wysiwyg_selected = Some(flat_pos);
+    st.wysiwyg_editing = None;
 }
 
 /// Build the link-click handler for a paint pass: a link whose href resolves
@@ -400,9 +399,9 @@ fn split_frontmatter(body: &str) -> (String, String) {
 }
 
 /// C3: close the currently-open editor and dispatch a Save to disk if the
-/// page is dirty (`save_status == Unsaved`). The live path in `commit` /
-/// `commit_block` has already spliced the text into `open_page.body` on every
-/// keystroke, so the only remaining step is to hit disk — but only when the
+/// page is dirty (`save_status == Unsaved`). The live path in `commit` has
+/// already spliced the text into `open_page.body` on every keystroke, so the
+/// only remaining step is to hit disk — but only when the
 /// page actually changed (the default C3: "save only when the line text
 /// actually changed").
 ///
@@ -482,23 +481,22 @@ fn frame_for_selection(ui: &mut egui::Ui, selected: Option<usize>, flat_pos: usi
         .corner_radius(2)
 }
 
-/// B2: paint a *container* (loose list, quote, table) whose editable content
-/// is split into per-sub-unit edits (one `BlockEdit` per item / quote line /
-/// table row).
+/// B2/C1: paint a run of **line-based** edits (a container's lines, or the
+/// whole of a heading / paragraph / code / tight list while it is being
+/// edited). Each edit is exactly one source line and shows its **verbatim**
+/// text, so the user always edits the Markdown source of that single line.
 ///
-/// **Read mode** (default): each sub-unit's text is shown as a single-line
-/// `Label` (rich rendering of the whole container is already covered by the
-/// parent read-only fallback when a sub-unit has no edit); a click target is
-/// overlaid on each unit's rect so the user can enter edit mode for *that
-/// specific unit* (not the whole container).
+/// **Read mode** (default): each line is a monospace label with a click target
+/// (single-click selects, double-click opens that line).
 ///
-/// **Edit mode** (`editing == Some(flat_pos)` for one of the sub-units):
-/// only that unit renders as a `TextEdit`; the others render read-only.
-/// Clicking a *different* unit re-targets the edit.
+/// **Edit mode** (`editing == Some(flat_pos)` for one of the lines): only the
+/// active line is a `TextEdit`; the others stay labels with click targets.
+/// Clicking a different line re-targets the edit. `Enter` commits and moves to
+/// the next source line (single-line fields never insert a newline).
 ///
 /// `sub_positions` are flat indices into `edits` (document order). `editing`
 /// is the snapshotted `wysiwyg_editing` flat index (may be out of range for
-/// this container, in which case all units paint read-only).
+/// this run, in which case all units paint read-only).
 fn paint_container(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -512,26 +510,39 @@ fn paint_container(
     for flat_pos in sub_positions {
         let edit = &edits[*flat_pos];
         if Some(*flat_pos) == editing {
-            // EDIT MODE for this sub-unit.
+            // EDIT MODE for this source line.
             let pre_text = edit.plain_text.clone();
             let mut text = pre_text.clone();
             let salt: (usize, usize) = (edit.root_idx, app.state().wysiwyg_split_gen);
-            paint_widget(ui, app, salt, &mut text, edit, *flat_pos);
+            let resp = paint_widget(ui, app, salt, &mut text, edit, *flat_pos);
             if text != pre_text {
                 commit(app, prefix, md_body, edit, &text);
+            }
+            // Single-line fields surrender focus on Enter; treat that as
+            // "move to the next source line" (the line-oriented equivalent of
+            // the old in-field newline).
+            if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                if *flat_pos + 1 < edits.len() {
+                    retarget_editor(app, *flat_pos + 1);
+                } else {
+                    close_editor_if_dirty(app);
+                }
             }
             if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 close_editor_if_dirty(app);
             }
         } else {
-            // READ MODE (C1): the sub-unit's `plain_text` is the **verbatim
-            // source line** (list-item bullet/task box, `>` quote marker, or
-            // `| … |` table row) — show it as a code-style label so the user
-            // sees the raw form they'll be editing. Wrap in a selection
-            // highlight Frame (C0) and overlay a click target on the label's
-            // rect (C0: single-click selects, double-click opens the editor).
+            // READ MODE (C1): the line's `plain_text` is the **verbatim source
+            // line** — show it as a code-style label so the user sees the raw
+            // form they'll be editing. Wrap in a selection highlight Frame (C0)
+            // and overlay a click target on the label's rect.
+            let shown = if edit.plain_text.is_empty() {
+                " ".to_string()
+            } else {
+                edit.plain_text.clone()
+            };
             let frame = frame_for_selection(ui, selected, *flat_pos);
-            let scope = frame.show(ui, |ui| ui.monospace(&edit.plain_text));
+            let scope = frame.show(ui, |ui| ui.monospace(shown));
             let rect = scope.response.rect;
             let clickable = line_interact(
                 ui,
@@ -559,9 +570,10 @@ fn line_nav_event_filter() -> egui::EventFilter {
     }
 }
 
-/// Route a splicable block to the right `TextEdit`: heading is a single-line
-/// sized field, a paragraph is a wrapping multiline field, and code is a
-/// monospace multiline panel. `desired_width(f32::INFINITY)` fills the
+/// Route a line-based edit to its `TextEdit`. Every source line is one
+/// **single-line monospace field** showing the verbatim Markdown line, so
+/// Up / Down (handled by `paint`) and Enter (handled by `paint_container`)
+/// walk source lines consistently. `desired_width(f32::INFINITY)` fills the
 /// available width (the parent `ui.vertical` scope in `preview::paint`
 /// provides the finite width allocation). egui mutates `text` in place on
 /// user input.
@@ -586,94 +598,92 @@ fn paint_widget(
     if focus_grab_now {
         app.state_mut().wysiwyg_focus_grab = false;
     }
-    let resp = match &edit.kind {
-        super::splice::BlockKind::Heading(level) => {
-            // BUG 3: headings render *multiline* so Enter inserts a `\n`
-            // (and the commit path splits the block) instead of losing focus
-            // the way a singleline field's Enter does.
-            let r = ui.add(
-                egui::TextEdit::multiline(text)
-                    .id_salt(salt)
-                    .font(egui::FontId::proportional(heading_size(*level)))
-                    .hint_text("heading")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(1)
-                    .event_filter(line_nav_event_filter())
-                    .cursor_at_end(true),
-            );
-            ui.add_space(8.0);
-            r
-        }
-        super::splice::BlockKind::Paragraph => {
-            let r = ui.add(
-                egui::TextEdit::multiline(text)
-                    .id_salt(salt)
-                    .hint_text("paragraph")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(1)
-                    .event_filter(line_nav_event_filter())
-                    .cursor_at_end(true),
-            );
-            ui.add_space(8.0);
-            r
-        }
-        super::splice::BlockKind::Code { lang, fenced } => {
-            if *fenced {
-                if let Some(l) = lang {
-                    ui.weak(l.as_str());
-                }
+    let resp = if edit.sub_index > 0 {
+        // C1 / one-line-per-field: every line-based edit is a **single-line**
+        // raw-source field. Headings, list markers, emphasis markers, etc. are
+        // part of the visible text, so editing the line never strips the
+        // Markdown that gives it its structure/formatting. Monospace keeps the
+        // raw source readable and the vertical size stable.
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .id_salt(salt)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .event_filter(line_nav_event_filter())
+                .cursor_at_end(true),
+        );
+        ui.add_space(2.0);
+        r
+    } else {
+        // Defensive fallback for a whole-block edit (no longer produced by
+        // `splicible_root_blocks`, kept so hand-built edits still paint).
+        match &edit.kind {
+            BlockKind::Heading(level) => {
+                let r = ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id_salt(salt)
+                        .font(egui::FontId::proportional(heading_size(*level)))
+                        .hint_text("heading")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .event_filter(line_nav_event_filter())
+                        .cursor_at_end(true),
+                );
+                ui.add_space(8.0);
+                r
             }
-            let r = ui.add(
-                egui::TextEdit::multiline(text)
-                    .id_salt(salt)
-                    .code_editor()
-                    .hint_text("code")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4)
-                    .event_filter(line_nav_event_filter())
-                    .cursor_at_end(true),
-            );
-            ui.add_space(10.0);
-            r
-        }
-        super::splice::BlockKind::List { .. } => {
-            // A whole simple list is one multiline field: the marker-less item
-            // texts, one per line. Enter adds a new line (a new list item),
-            // ↑/↓ move the caret between lines — the plain-text field gives
-            // both for free (PLAN-GUI §8 WYSIWYG list editing).
-            let r = ui.add(
-                egui::TextEdit::multiline(text)
-                    .id_salt(salt)
-                    .hint_text("list item, one per line — Enter for a new item")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(1)
-                    .event_filter(line_nav_event_filter())
-                    .cursor_at_end(true),
-            );
-            ui.add_space(8.0);
-            r
-        }
-        super::splice::BlockKind::ListItem
-        | super::splice::BlockKind::QuoteLine
-        | super::splice::BlockKind::TableRow => {
-            // B2/C1: a single line inside a container (loose list item, quote
-            // line, table row). Under C1 the `text` is the **verbatim source
-            // line** for *every* sub-unit (bullet/task box + content, `>` +
-            // content, or a `| … |` row) — the raw form the user edits — and
-            // `splice` writes it back identity. Render a single-line field that
-            // fills the width of its container (the parent paint path already
-            // wraps the sub-unit in an indented vertical scope, as the
-            // renderer does).
-            let r = ui.add(
-                egui::TextEdit::singleline(text)
-                    .id_salt(salt)
-                    .hint_text("loose list item / quote line / table row")
-                    .desired_width(f32::INFINITY)
-                    .event_filter(line_nav_event_filter())
-                    .cursor_at_end(true),
-            );
-            ui.add_space(4.0);
-            r
+            BlockKind::Paragraph => {
+                let r = ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id_salt(salt)
+                        .hint_text("paragraph")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .event_filter(line_nav_event_filter())
+                        .cursor_at_end(true),
+                );
+                ui.add_space(8.0);
+                r
+            }
+            BlockKind::Code { .. } => {
+                let r = ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id_salt(salt)
+                        .code_editor()
+                        .hint_text("code")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .event_filter(line_nav_event_filter())
+                        .cursor_at_end(true),
+                );
+                ui.add_space(10.0);
+                r
+            }
+            BlockKind::List { .. } => {
+                let r = ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id_salt(salt)
+                        .hint_text("list item, one per line")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .event_filter(line_nav_event_filter())
+                        .cursor_at_end(true),
+                );
+                ui.add_space(8.0);
+                r
+            }
+            BlockKind::ListItem | BlockKind::QuoteLine | BlockKind::TableRow => {
+                let r = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id_salt(salt)
+                        .hint_text("source line")
+                        .desired_width(f32::INFINITY)
+                        .event_filter(line_nav_event_filter())
+                        .cursor_at_end(true),
+                );
+                ui.add_space(4.0);
+                r
+            }
         }
     };
     if focus_grab_now {
@@ -696,80 +706,6 @@ fn commit(app: &mut App, prefix: &str, md_body: &str, edit: &BlockEdit, new_text
     let new_body = format!("{prefix}{new_md_body}");
     if let Some(slot) = app.state_mut().open_page.as_mut() {
         slot.body = Some(new_body);
-    }
-    app.mark_unsaved();
-}
-
-/// BUG 3 (Enter = new block): commit a heading / paragraph edit, honouring a
-/// newline in the text.
-///
-/// For `Heading` / `Paragraph` blocks, a `\n` in the committed text means the
-/// user pressed Enter at the caret: split at the first newline so the *before*
-/// part stays the current block and the *after* part becomes a NEW paragraph
-/// right after it (or the existing trailing empty paragraph, re-focused, if one
-/// is already present — `next_is_empty_para`). The split bumps
-/// `wysiwyg_split_gen` so the `TextEdit`s' `id_salt` (and therefore their
-/// egui-backed text buffers) are reset for the next frame — otherwise the
-/// stale single-field buffer would re-insert the `\n` we just consumed.
-///
-/// `Code` / `List` blocks keep the "newline = new line / new item" semantics
-/// their multiline field already gives; they commit as a plain re-splice.
-fn commit_block(
-    app: &mut App,
-    prefix: &str,
-    md_body: &str,
-    edits: &[BlockEdit],
-    pos: usize,
-    edit: &BlockEdit,
-    new_text: &str,
-) {
-    if !matches!(edit.kind, BlockKind::Heading(_) | BlockKind::Paragraph)
-        || !new_text.contains('\n')
-    {
-        // No newline (or a kind that treats newlines as intra-block): plain edit.
-        commit(app, prefix, md_body, edit, new_text);
-        return;
-    }
-
-    // The text contains a newline: split at the first one.
-    let (first_line, rest) = match new_text.find('\n') {
-        Some(i) => (new_text[..i].to_string(), new_text[i + 1..].to_string()),
-        None => (new_text.to_string(), String::new()),
-    };
-
-    // Is the *next* splicable paragraph (next Paragraph in `edits` order,
-    // which follows the current block's source range) already an empty
-    // paragraph? That's the "already an empty block after the heading" case
-    // (typical of a freshly created page): focus *it* instead of inserting a
-    // duplicate.
-    let next_is_empty_para = edits
-        .iter()
-        .skip(pos + 1)
-        .find(|n| matches!(n.kind, BlockKind::Paragraph))
-        .map(|n| n.plain_text.trim().is_empty())
-        .unwrap_or(false);
-
-    let new_body = split_paragraph(md_body, edit, &first_line, &rest, next_is_empty_para);
-
-    // Repoint the edit target and reset the `TextEdit`'s `id_salt` bump
-    // *before* the identity check. A real split (rest non-empty) creates a
-    // new splicable paragraph at `pos + 1`; repoint focus to it. A bare Enter
-    // (rest empty) is a no-op (block unchanged) and keeps focus in the same
-    // field — the user can keep editing without a fresh-paragraph surprise.
-    if !rest.trim().is_empty() {
-        app.state_mut().wysiwyg_editing = Some(pos + 1);
-    }
-    // `split_gen` is bumped unconditionally (a bare Enter must also clear the
-    // stale `\n` from the field buffer, and a content split needs the id_salt
-    // reset so the new-paragraph field is a FRESH widget with a clean buffer).
-    let st = app.state_mut();
-    st.wysiwyg_split_gen = st.wysiwyg_split_gen.wrapping_add(1);
-
-    if new_body == *md_body {
-        return; // identity round-trip: no effective change to the body.
-    }
-    if let Some(slot) = app.state_mut().open_page.as_mut() {
-        slot.body = Some(format!("{prefix}{new_body}"));
     }
     app.mark_unsaved();
 }
@@ -879,8 +815,8 @@ mod tests {
         });
     }
 
-    /// Editing a list's plain text commits a span-isolated splice: the list
-    /// lines change, the surrounding blocks (heading, paragraph, quote) are
+    /// Editing one source line of a list commits a span-isolated splice: only
+    /// that line changes, every sibling line and the surrounding blocks are
     /// byte-identical, and the page is marked unsaved.
     #[test]
     fn list_edit_commits_span_isolated() {
@@ -889,10 +825,9 @@ mod tests {
         let doc = md::parse(&md_body);
         let edit = splicible_root_blocks(&doc, &md_body)
             .into_iter()
-            .find(|e| matches!(e.kind, BlockKind::List { .. }))
-            .expect("a list");
-        // The Enter-new-line flow: a new (blank-at-commit) item was typed.
-        commit(&mut app, &prefix, &md_body, &edit, "one\nthree-new");
+            .find(|e| e.plain_text == "- one")
+            .expect("the first list line");
+        commit(&mut app, &prefix, &md_body, &edit, "- ONE");
         assert_eq!(
             app.state()
                 .open_page
@@ -900,7 +835,7 @@ mod tests {
                 .expect("page")
                 .body
                 .as_deref(),
-            Some("- one\n- three-new\n\ntail\n")
+            Some("- ONE\n- two\n\ntail\n")
         );
     }
 
@@ -932,15 +867,13 @@ mod tests {
         let mut app = app_with_body(body);
         let (prefix, md_body) = split_frontmatter(body);
         let doc = md::parse(&md_body);
-        let list_idx = doc
-            .root
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let item = edits
             .iter()
-            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
-            .expect("a list");
-        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
-            .expect("splicable checklist");
-        let r = list_edit.body_range.clone();
-        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 0);
+            .find(|e| e.plain_text == "- [ ] todo")
+            .expect("the first checklist line");
+        let r = item.body_range.clone();
+        commit_checklist_toggle_line(&mut app, &prefix, &md_body, item);
         let new_body = app
             .state()
             .open_page
@@ -963,54 +896,49 @@ mod tests {
         let mut app = app_with_body(body);
         let (prefix, md_body) = split_frontmatter(body);
         let doc = md::parse(&md_body);
-        let list_idx = doc
-            .root
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let item = edits
             .iter()
-            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
-            .expect("a list");
-        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
-            .expect("splicable checklist");
+            .find(|e| e.plain_text == "- [i] in-progress")
+            .expect("the special-marker line");
         let before = app.state().open_page.as_ref().unwrap().body.clone();
-        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 0);
+        commit_checklist_toggle_line(&mut app, &prefix, &md_body, item);
         let after = app.state().open_page.as_ref().unwrap().body.clone();
         assert_eq!(before, after, "special marker should not toggle");
     }
 
-    /// B1: a plain list (no task markers) has `tasks` empty in the IR, so a
-    /// checkbox click on item 0 is a no-op (no `Some(c)` at index 0).
+    /// B1: a plain list item (no task marker) is a no-op for checkbox clicks.
     #[test]
     fn checklist_toggle_on_plain_item_noop() {
         let body = "- [ ] task\n- plain no-marker\n";
         let mut app = app_with_body(body);
         let (prefix, md_body) = split_frontmatter(body);
         let doc = md::parse(&md_body);
-        let list_idx = doc
-            .root
+        let edits = splicible_root_blocks(&doc, &md_body);
+        let item = edits
             .iter()
-            .position(|&i| matches!(doc.blocks[i], md::Block::List { .. }))
-            .expect("a list");
-        let list_edit = crate::ui::splice::tight_list_span_for(&doc, &md_body, list_idx)
-            .expect("splicable checklist");
+            .find(|e| e.plain_text == "- plain no-marker")
+            .expect("the plain line");
         let before = app.state().open_page.as_ref().unwrap().body.clone();
-        commit_checklist_toggle(&mut app, &prefix, &md_body, &list_edit, 1);
+        commit_checklist_toggle_line(&mut app, &prefix, &md_body, item);
         let after = app.state().open_page.as_ref().unwrap().body.clone();
         assert_eq!(before, after, "non-task item should not toggle");
     }
 
-    /// Typing into a heading widget commits a span-isolated splice: the heading
-    /// line changes, the rest of the body (frontmatter + following blocks) is
-    /// byte-identical, and the page is marked unsaved.
+    /// Typing into a heading's raw-source line commits a span-isolated splice:
+    /// the heading line changes (marker preserved because it is part of the
+    /// edited text), the rest of the body is byte-identical, and the page is
+    /// marked unsaved.
     #[test]
     fn heading_edit_commits_span_isolated() {
         let mut app = app_with_body("# Old\n\nbody tail\n");
-        let text = "Renamed heading".to_string();
-        // Drive the same code path the widget does: serialize + splice + commit.
+        let text = "# Renamed heading".to_string();
         let (prefix, md_body) = split_frontmatter("# Old\n\nbody tail\n");
         let doc = md::parse(&md_body);
         let edit = splicible_root_blocks(&doc, &md_body)
             .into_iter()
             .find(|e| matches!(e.kind, BlockKind::Heading(1)))
-            .expect("an h1");
+            .expect("an h1 line");
         commit(&mut app, &prefix, &md_body, &edit, &text);
         assert_eq!(
             app.state()
