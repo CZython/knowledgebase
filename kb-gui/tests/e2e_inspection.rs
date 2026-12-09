@@ -1591,7 +1591,10 @@ fn e2e_d3_search_auto_open() {
         .is_some()
     })
     .unwrap_or_else(|e| {
-        dump_tree(&mut c, &format!("[d3-B] beta page did not open on Enter ({e})"));
+        dump_tree(
+            &mut c,
+            &format!("[d3-B] beta page did not open on Enter ({e})"),
+        );
         panic!("[d3-B] single-result query did not open on Enter (see dump)");
     });
     eprintln!("[d3] 'kangaroo' opened the Beta page on Enter");
