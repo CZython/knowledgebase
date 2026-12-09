@@ -14,7 +14,10 @@
 
 use std::ops::Range;
 
-use super::md::{end_of, flat_text, lines_of, list_item_text_from_line, ws_strip, Block, Doc};
+use super::md::{
+    end_of, flat_text, lines_of, list_item_text_from_line, looks_like_ascii_art, ws_strip, Block,
+    Doc,
+};
 
 /// The structural kind of a splicable block, plus the serialization hints the
 /// renderer needs to rebuild its Markdown (heading level, code language/fence
@@ -128,7 +131,14 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                     range,
                 ));
             }
-            Block::Code { lang, .. } => {
+            Block::Code { text, lang } => {
+                // ASCII art is rendered as one preformatted block (see
+                // `md::fence_ascii_art`), but its source span is not a normal
+                // fenced/indented code range. Leave it non-editable rather
+                // than let `serialize_sub` re-indent and corrupt the drawing.
+                if looks_like_ascii_art(text) {
+                    continue;
+                }
                 let Some(range) = block.range(body) else {
                     continue;
                 };

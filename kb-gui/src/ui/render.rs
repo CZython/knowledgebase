@@ -334,6 +334,10 @@ fn paint_code_block(ui: &mut egui::Ui, lang: &Option<String>, text: &str) {
         .inner_margin(egui::Margin::same(6))
         .corner_radius(4);
     frame.show(ui, |ui| {
+        // Let the tinted panel span the full content column even when the
+        // code lines are short; otherwise the background stops at the
+        // longest line and looks like a floating, truncated box.
+        ui.set_min_width(ui.available_width());
         ui.add(
             egui::Label::new(
                 egui::RichText::new(text.to_string())
