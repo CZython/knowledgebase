@@ -276,11 +276,15 @@ fn append_inlines(job: &mut LayoutJob, inlines: &[Inline], ink: &Ink, wr: Wrap) 
             Inline::Strikethrough(inner) => {
                 append_inlines(job, inner, ink, with(wr, false, false, true))
             }
-            Inline::Break(hard) => {
-                let text = if *hard { "\n" } else { " " };
+            Inline::Break(_hard) => {
+                // Keep a source line break as a line break in the formatted
+                // view. CommonMark would collapse a *soft* break to a space,
+                // but that concatenates adjacent source lines and destroys
+                // layouts such as ASCII art. The raw view already treats
+                // every source line as a line, so the formatted view matches.
                 let mut f = egui::TextFormat::simple(ink.base_font.clone(), ink.color);
                 apply(&mut f, ink, wr);
-                job.append(text, 0.0, f);
+                job.append("\n", 0.0, f);
             }
         }
     }
@@ -624,6 +628,23 @@ mod tests {
             ui.vertical(|ui| {
                 paint_doc_with(ui, &doc, &mut h);
             });
+        });
+    }
+
+    #[test]
+    fn adjacent_source_lines_render_as_separate_lines() {
+        let doc = md::parse("first line\nsecond line\nthird line");
+        let Block::Paragraph { inlines } = &doc.blocks[doc.root[0]] else {
+            panic!("expected a paragraph");
+        };
+        egui::__run_test_ui(|ui| {
+            let ink = Ink::new(ui, 0.0);
+            let mut job = LayoutJob {
+                break_on_newline: true,
+                ..Default::default()
+            };
+            append_inlines(&mut job, inlines, &ink, Wrap::default());
+            assert_eq!(job.text, "first line\nsecond line\nthird line");
         });
     }
 
