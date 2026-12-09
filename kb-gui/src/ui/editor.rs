@@ -6,18 +6,16 @@
 //! header. Persisted in `AppState::show_line_numbers`.
 //!
 //! The gutter is *guaranteed* to be row-aligned with the code by
-//! construction: we lay out the body text with the **exact same**
-//! `font_id` (TextStyle::Monospace), `line_height`
-//! (`row_height` + `extra_text_line_spacing`), `wrap` width, and
-//! `keep_trailing_whitespace` as the `TextEdit::multiline`'s internal
-//! layouter (egui 0.37's `text_edit::builder` builds a
-//! `LayoutJob::simple(text, font, color, wrap_width=available_size.x,
-//! keep_trailing_whitespace=true)` per row). So our pre-computed body
-//! galley's `rows` are structurally identical to the TextEdit galley's
-//! `rows`, and each gutter number can be painted at the first visual row
-//! of its source line (the row containing that line's last character —
-//! `galley.pos_at(line_start_offset)` in egui terms), which is exactly
-//! what "line numbers = source lines, even with word wrap" means.
+//! construction: instead of pre-laying-out the body at a guessed wrap
+//! width, we paint the numbers from the **galley the `TextEdit` itself
+//! returned** (`TextEditOutput::galley` / `galley_pos`). That galley is
+//! the one being painted, already at the real wrap width, so each gutter
+//! number can be placed at the first visual row of its source line (a
+//! soft-wrapped line contributes several visual rows; only the last one
+//! `ends_with_newline`). Because the y coordinate is derived from
+//! `galley_pos`, the numbers follow the text through **scrolling** too.
+//! That is exactly what "line numbers = source lines, even with word
+//! wrap" means.
 
 use eframe::egui;
 use eframe::egui::{Align2, FontId, Pos2, Sense, Vec2};
@@ -114,7 +112,6 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
     // Hoist the visuals (immutable values) BEFORE the closure, since inside
     // the closure `ui` is immutably borrowed and `&mut` borrows collide.
     let weak_text_color = ui.visuals().weak_text_color();
-    let spacing_x = style.spacing.item_spacing.x;
     let gutter_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
     // The ONE vertical (and horizontal, for very long lines) scroll area.
@@ -125,62 +122,46 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui_inner| {
             ui_inner.set_min_size(ui_inner.available_size());
             ui_inner.horizontal(|ui_row| {
-                // ── TextEdit's actual wrap width ───────────────────────────
-                // egui 0.37's `TextEdit::multiline` (see
-                // `text_edit::builder.rs` — the text atom closure calls
-                // `layouter(ui, text, args.available_size.x)`) wraps at the
-                // space remaining in its row: after the gutter column has
-                // been allocated, `wrap_w = ui_row.available_width() -
-                // gutter_width`. (The `desired_width(INFINITY)` is NOT a
-                // no-wrap knob here — it only sizes the allocation; the
-                // wrap happens at the row's available width, which is why
-                // the old 1-line-1-number gutter drifted below the first
-                // long line.)
-                //
-                // We re-lay-out the body ourselves at that SAME width with
-                // the same `font_id` / `line_height` /
-                // `keep_trailing_whitespace` as the TextEdit's internal
-                // default layouter, so the resulting galley's `rows` are
-                // structurally identical to the TextEdit's, and each gutter
-                // number can be placed at its source line's FIRST row.
-                // ---- Gutter (if enabled) ---------------------------------
-                // Allocate the gutter column's width + the *body*'s content
-                // height (NOT `line_count * line_height` — with wrapping the
-                // body is taller than the source line count). Then paint
-                // each source-line number at its FIRST visual row.
-                if line_numbers_on {
-                    // Re-lay-out the body at the TextEdit's ACTUAL wrap width
-                    // (see the header comment above) so `body_galley.rows`
-                    // mirrors the TextEdit's rows 1:1. Only needed when the
-                    // gutter is on; otherwise skip the redundant layout.
-                    let wrap_w = (ui_row.available_width() - gutter_width - spacing_x).max(24.0);
-                    let body_galley = ui_row.fonts_mut(|f| {
-                        let mut job = egui::text::LayoutJob::simple(
-                            text.clone(),
-                            font_id.clone(),
-                            egui::Color32::WHITE,
-                            wrap_w,
-                        );
-                        job.keep_trailing_whitespace = true;
-                        for s in job.sections.iter_mut() {
-                            s.format.line_height = Some(line_height);
-                        }
-                        f.layout_job(job)
-                    });
-                    let total_h = body_galley.size().y.max(line_count as f32 * line_height);
-                    let gutter_rect = ui_row
-                        .allocate_response(Vec2::new(gutter_width, total_h), Sense::hover())
-                        .rect;
+                // Reserve the gutter column BEFORE the TextEdit so the
+                // TextEdit wraps in the remaining width. Only the column's
+                // x range is needed here; the numbers are painted *after*
+                // the TextEdit, using the exact galley it laid out (see
+                // below), so they cannot drift from the painted text.
+                let gutter_rect = if line_numbers_on {
+                    let h = line_count as f32 * line_height;
+                    Some(
+                        ui_row
+                            .allocate_response(Vec2::new(gutter_width, h), Sense::hover())
+                            .rect,
+                    )
+                } else {
+                    None
+                };
 
+                // ---- The TextEdit ----------------------------------------
+                // `.code_editor()` = monospace + focus lock. It wraps at
+                // the row's remaining width; the outer `ScrollArea::both`
+                // handles scrolling. `desired_rows(80)` gives it a stable
+                // minimum height.
+                let out = egui::TextEdit::multiline(&mut text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(80)
+                    .show(ui_row);
+
+                // ---- Line numbers ----------------------------------------
+                // Paint from `out.galley` / `out.galley_pos`: the galley
+                // the TextEdit *actually* painted, at the real wrap width.
+                // `galley_pos` is a screen coordinate (it includes the
+                // ScrollArea's current offset), so the numbers scroll with
+                // the text. `source_line_first_row` maps each source line to
+                // its first visual row, so wrapped lines keep one number.
+                if let Some(gutter_rect) = gutter_rect {
                     let painter = ui_row.painter();
                     let x_right = gutter_rect.max.x - GUTTER_RIGHT_PAD + 1.0;
 
-                    // Resolve: for each source line i, the index of its
-                    // FIRST visual row in `body_galley.rows` (see
-                    // `source_line_first_row` for the newline-row counting
-                    // trick that makes word-wrap and blank lines both work).
                     let map = source_line_first_row(
-                        &body_galley
+                        &out.galley
                             .rows
                             .iter()
                             .map(|r| r.ends_with_newline)
@@ -189,10 +170,14 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
                     );
 
                     for (i, row_idx) in map.iter().enumerate() {
-                        let row = body_galley.rows.get(*row_idx);
-                        let y_center = row
-                            .map(|r| r.pos.y + r.row.size.y / 2.0)
-                            .unwrap_or(i as f32 * line_height + line_height / 2.0);
+                        let y_center = out
+                            .galley
+                            .rows
+                            .get(*row_idx)
+                            .map(|r| out.galley_pos.y + r.pos.y + r.row.size.y / 2.0)
+                            .unwrap_or(
+                                out.galley_pos.y + i as f32 * line_height + line_height / 2.0,
+                            );
                         painter.text(
                             Pos2::new(x_right, y_center),
                             Align2::RIGHT_CENTER,
@@ -202,35 +187,15 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
                         );
                     }
 
-                    // Vertical separators (a single 1 px line down the right
-                    // edge of the gutter column) — the classic split look.
+                    // Vertical separator: span the whole painted text, not
+                    // just the (possibly shorter) gutter allocation.
+                    let bottom = out.response.response.rect.max.y.max(gutter_rect.max.y);
                     painter.vline(
                         gutter_rect.max.x - 1.0,
-                        gutter_rect.min.y..=gutter_rect.max.y,
+                        gutter_rect.min.y..=bottom,
                         gutter_stroke,
                     );
-
-                    // Gap between separator and the first code character.
-                    // Already accounted for in `gutter_width` so the TextEdit
-                    // starts here; `add_space` makes it explicit and keeps
-                    // `cursor().max.x` consistent.
-                    // ui_row.add_space(GUTTER_TO_TEXT_GAP);
                 }
-
-                // ---- The TextEdit ----------------------------------------
-                // `.code_editor()` = monospace + focus lock; `.desired_width(∞)`
-                // is the "no wrap" knob (see TextEdit docs on `desired_width`):
-                // the galley takes as many lines as the text has, not the
-                // viewport's, so 1 galley row == 1 source line. The outer
-                // `ScrollArea::both` handles the very-long-line case
-                // (horizontal scroll).
-                let resp = egui::TextEdit::multiline(&mut text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(80)
-                    .show(ui_row);
-                // (Optional) hook to keep the cursor visible on scroll:
-                let _ = resp; // response reserved for future "scroll to cursor"
             });
         });
 
@@ -369,5 +334,73 @@ mod tests {
         let ends = [false];
         let map = source_line_first_row(&ends, 1);
         assert_eq!(map, [0]);
+    }
+
+    /// Lay out `text` exactly like the editor's `TextEdit` does (monospace,
+    /// `keep_trailing_whitespace`, no explicit line-height override — the
+    /// real widget lays each line out with the default row height).
+    fn layout_galley(text: &str, wrap_width: f32) -> std::sync::Arc<egui::Galley> {
+        let ctx = egui::Context::default();
+        let mut galley = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::simple(
+                text.to_owned(),
+                font_id,
+                egui::Color32::WHITE,
+                wrap_width,
+            );
+            job.keep_trailing_whitespace = true;
+            galley = Some(ui.fonts_mut(|f| f.layout_job(job)));
+        })
+        .drop_without_applying_deltas();
+        galley.expect("the UI pass should have laid out the text")
+    }
+
+    fn row_text(galley: &egui::Galley, row: usize) -> String {
+        galley.rows[row].row.glyphs.iter().map(|g| g.chr).collect()
+    }
+
+    /// Short text, no wrapping: every source line gets a number and the
+    /// numbers sit on consecutive visual rows.
+    #[test]
+    fn short_text_gutter_tracks_each_line() {
+        let galley = layout_galley("alpha\nbeta\ngamma", 10_000.0);
+        let ends: Vec<bool> = galley.rows.iter().map(|r| r.ends_with_newline).collect();
+        let map = source_line_first_row(&ends, 3);
+        assert_eq!(map, [0, 1, 2], "one number per source line");
+        assert_eq!(row_text(&galley, map[0]), "alpha");
+        assert_eq!(row_text(&galley, map[1]), "beta");
+        assert_eq!(row_text(&galley, map[2]), "gamma");
+    }
+
+    /// Long text with word wrap: the first source line wraps into several
+    /// visual rows, but the following numbers must still land on the first
+    /// visual row of *their* source line (not drift by the wrap count).
+    #[test]
+    fn wrapped_text_gutter_marks_first_row_of_each_source_line() {
+        let text = "one two three four five six seven eight nine ten\nalpha\nbeta";
+        let galley = layout_galley(text, 70.0);
+        let ends: Vec<bool> = galley.rows.iter().map(|r| r.ends_with_newline).collect();
+        let map = source_line_first_row(&ends, 3);
+
+        assert_eq!(map.len(), 3);
+        assert!(
+            map[1] > 1,
+            "the long first line should wrap to more than one visual row"
+        );
+        assert!(
+            map[1] > map[0] && map[2] > map[1],
+            "numbers must stay in source-line order"
+        );
+        assert_eq!(row_text(&galley, map[1]), "alpha");
+        assert_eq!(row_text(&galley, map[2]), "beta");
     }
 }
