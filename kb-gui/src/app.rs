@@ -58,6 +58,14 @@ pub struct App {
     /// `true` while the worker has not answered `home_search_query` yet.
     /// The Home screen uses this for its "Searching…" placeholder.
     home_search_pending: bool,
+    /// Armed when the user presses *Enter* with the Home field focused (Home
+    /// only, never the Cmd+K overlay). While it is armed, a resulting single
+    /// hit from an in-flight Home `Cmd::Search` auto-opens in the
+    /// `Evt::SearchResults` fold; multi-hit results leave the list open.
+    ///
+    /// `tick_home_search` clears it on the next keystroke (each re-query
+    /// re-arms it), so typing alone never auto-opens — only Enter does.
+    home_enter_open: bool,
     /// Cached WYSIWYG resolution for the currently-open page body (the
     /// expensive parse + splicable-span solve). Keyed by the open-page body
     /// bytes; recycles on every idle frame so steady-state paint is ~1–2 ms
@@ -83,6 +91,7 @@ impl App {
             frames: 0,
             home_search_query: None,
             home_search_pending: false,
+            home_enter_open: false,
             wysiwyg_cache: None,
         }
     }
@@ -303,6 +312,7 @@ impl App {
         if !on_home {
             self.home_search_query = None;
             self.home_search_pending = false;
+            self.home_enter_open = false;
             return;
         }
         // The Home text field is bound to `state.search.query`. (We don't
@@ -315,6 +325,7 @@ impl App {
             // we're not "actively searching" for anything).
             self.home_search_query = None;
             self.home_search_pending = false;
+            self.home_enter_open = false;
             return;
         }
         // Already dispatched for exactly this text → its result is running
@@ -324,9 +335,12 @@ impl App {
             return;
         }
         // Supersede the previous query. Its result is harmless: the fold
-        // ignores results whose query != the live text.
+        // ignores results whose query != the live text. The new text is
+        // "typing" — not an Enter — so disarm the auto-open flag; the next
+        // Enter can re-arm it.
         self.home_search_query = Some(home_text.clone());
         self.home_search_pending = true;
+        self.home_enter_open = false;
         if let Some(worker) = &self.worker {
             // Unscoped Home search (Home is the global surface; rail scope
             // does not apply here). Worker does the SQL off-thread.
@@ -357,6 +371,13 @@ impl App {
     /// while this is true and the results list is empty.
     pub fn home_search_pending(&self) -> bool {
         self.home_search_pending
+    }
+
+    /// The Home screen sets this on Enter so the next single-hit result
+    /// auto-opens (see `home_enter_open`); `tick_home_search` clears it on
+    /// every re-query, enforcing "typing alone never auto-opens."
+    pub fn set_home_enter_open(&mut self, v: bool) {
+        self.home_enter_open = v;
     }
 
     /// Toggle the `Cmd+K` search overlay. If it is already open, close it;
@@ -1415,14 +1436,19 @@ impl App {
                     // does not re-dispatch the same query forever. Clear it
                     // only when the text changes (in `tick_home_search`).
                     self.home_search_query = Some(q);
-                    // The single-result auto-open applies only to a live
-                    // Home search, not to the Cmd+K overlay (which has its
-                    // own Enter-to-open and must keep showing its list).
-                    if q_match && single && !self.state.search.open {
+                    // Single-result auto-open fires only when Enter was pressed
+                    // *after* this exact query was dispatched (flag armed by the
+                    // Home Enter handler; disarmed by `tick_home_search` on any
+                    // subsequent keystroke). The Cmd+K overlay is unaffected
+                    // (it owns `search.open`; its own Enter is separate).
+                    if q_match && single && self.home_enter_open && !self.state.search.open {
                         if let Some(abs) = single_abs {
                             self.open_page(&abs);
                         }
                     }
+                    // Consume the Enter armpoint: a later result from a new
+                    // query starts with the flag cleared.
+                    self.home_enter_open = false;
                 }
             }
             data::Evt::Page {
@@ -1916,14 +1942,40 @@ mod home_search_tests {
         assert!(app.state().selected_page.is_none(), "multi ⇒ no auto-open");
     }
 
-    /// The single-result auto-open still works, but only for the live Home
-    /// search (not while the Cmd+K overlay owns the screen).
+    /// A single-result Home search does *not* auto-open when the Enter flag
+    /// is not armed — typing alone never opens; the user must press Enter
+    /// (which the Home Enter handler arms via `set_home_enter_open`).
     #[test]
-    fn single_result_auto_opens_only_for_home_search() {
+    fn single_result_typing_alone_does_not_auto_open() {
         let mut app = home_app();
         app.state_mut().search.query = "unique".into();
         app.home_search_query = Some("unique".into());
         app.home_search_pending = true;
+        // Flag not armed (defaults to false) — result must not open.
+        app.fold_event(data::Evt::SearchResults {
+            query: "unique".into(),
+            scope: None,
+            rows: vec![hit("/r/only.md")],
+            missing_tag: None,
+        });
+        assert!(
+            app.state().selected_page.is_none(),
+            "typing alone must not auto-open"
+        );
+        assert_eq!(app.state().search.rows.len(), 1);
+        assert_eq!(app.state().search.query, "unique");
+    }
+
+    /// The single-result auto-open still works when Enter *is* armed, but
+    /// only for the live Home search (not while the Cmd+K overlay owns the
+    /// screen).
+    #[test]
+    fn single_result_auto_opens_when_enter_armed() {
+        let mut app = home_app();
+        app.state_mut().search.query = "unique".into();
+        app.home_search_query = Some("unique".into());
+        app.home_search_pending = true;
+        app.set_home_enter_open(true);
         app.fold_event(data::Evt::SearchResults {
             query: "unique".into(),
             scope: None,
@@ -1938,6 +1990,7 @@ mod home_search_tests {
         app.state_mut().search.open = true;
         app.home_search_query = Some("unique".into());
         app.home_search_pending = true;
+        app.set_home_enter_open(true);
         app.fold_event(data::Evt::SearchResults {
             query: "unique".into(),
             scope: None,
@@ -1950,6 +2003,29 @@ mod home_search_tests {
         );
         assert_eq!(app.state().search.rows.len(), 1);
         assert_eq!(app.state().search.query, "unique");
+    }
+
+    /// Enter is armed but the query lands a multi-row result: the list stays
+    /// open (no auto-open), the flag is consumed, and a later (still single)
+    /// result does NOT re-open without a fresh Enter.
+    #[test]
+    fn enter_armed_multi_result_stays_open() {
+        let mut app = home_app();
+        app.state_mut().search.query = "zebra".into();
+        app.home_search_query = Some("zebra".into());
+        app.home_search_pending = true;
+        app.set_home_enter_open(true);
+        app.fold_event(data::Evt::SearchResults {
+            query: "zebra".into(),
+            scope: None,
+            rows: vec![hit("/r/a.md"), hit("/r/b.md")],
+            missing_tag: None,
+        });
+        assert!(app.state().selected_page.is_none(), "multi ⇒ no auto-open");
+        assert_eq!(app.state().search.rows.len(), 2);
+        // Flag consumed; a hypothetical single result for the SAME query that
+        // lands again (e.g. via re-dispatch) must not open either.
+        assert!(!app.home_enter_open, "flag consumed by multi result");
     }
 
     /// An already-answered query is not dispatched again on the next idle

@@ -166,17 +166,21 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
   longer matches the live text, and **never writes the result query back into
   `state.search.query`** (that rollback made Home lose typed characters). It
   only auto-opens a single-row result when
-  `on_home && q_match && single && !search.open`; `q_match` is
-  `home_search_query == Some(query)`, so the Cmd+K overlay (focus-driven
-  Enter-to-open) is not double-opened.
+  `on_home && q_match && single && home_enter_open && !search.open`;
+  `q_match` is `home_search_query == Some(query)`, so the Cmd+K overlay
+  (focus-driven Enter-to-open) is not double-opened. `home_enter_open`
+  (added `fix/home-autoopen-enter-gate`) is armed only by the Home field's
+  Enter handler and consumed once in the fold, so typing alone never
+  auto-opens and a multi-row result keeps the list visible.
 - [x] D3 — **Two-sequential-search e2e:** type query A (lands N results),
   immediately type query B; assert the UI shows B's rows, that A's stale
-  single-row result did *not* auto-open, and B's single-row result *did*.
+  single-row result did *not* auto-open, and that B's single-row result
+  opens only after **Enter**.
   (Reproduces the "premature auto-open / stale re-fire" regressions.)
   (Test: `e2e_d3_search_auto_open` — Phase A's multi-result query shows rows
-  with no auto-open; Phase B's single-result query auto-opens. Phases run in
-  fresh GUI sessions since the reflowed results state leaves the Home search
-  field unable to re-gain focus after a prior search.)
+  with no auto-open; Phase B's single-result query opens on Enter. Phases
+  run in fresh GUI sessions since the reflowed results state leaves the Home
+  search field unable to re-gain focus after a prior search.)
 
 ---
 

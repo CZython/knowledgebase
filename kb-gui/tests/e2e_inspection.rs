@@ -1242,9 +1242,19 @@ fn e2e_c4_edit_navigation() {
     c.apply_events(vec![egui::Event::Text(c4_title.to_string())])
         .unwrap();
     let _ = c.settle(16);
+    // Enter arms the single-hit auto-open (Enter-gated since D3 behavior);
+    // the single-result query above now opens only on this keystroke.
+    {
+        let m = no_mods();
+        c.apply_events(vec![
+            key_event(Key::Enter, true, m),
+            key_event(Key::Enter, false, m),
+        ])
+        .unwrap();
+    }
+    let _ = c.settle(16);
 
-    // A single-result query auto-opens the page (D3 behavior), so just
-    // wait for it to be open. Wait for the page to open (heading visible in the document pane).
+    // Wait for the page to open (heading visible in the document pane).
     let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
         let (n, r) = flatten_tree(t);
         find_node(&n, r, |n| {
@@ -1254,10 +1264,10 @@ fn e2e_c4_edit_navigation() {
         .is_some()
     })
     .unwrap_or_else(|e| {
-        dump_tree(&mut c, &format!("[c4] page did not auto-open ({e})"));
-        panic!("[c4] page did not open in Formatted view (see dump)");
+        dump_tree(&mut c, &format!("[c4] page did not open on Enter ({e})"));
+        panic!("[c4] page did not open in Formatted view after Enter (see dump)");
     });
-    eprintln!("[c4] page auto-opened, para-a visible");
+    eprintln!("[c4] page opened on Enter, para-a visible");
 
     // Find paragraph A in the center document pane and double-click it.
     let (nodes, root) = flatten_tree(&tree);
@@ -1464,7 +1474,8 @@ fn e2e_d3_search_auto_open() {
 
     // Wait for the two result rows (a 2-result query shows "2 matches" and
     // both row buttons; assert the row is visible, which also proves a page
-    // did not auto-open and navigate away from Home).
+    // did not auto-open and navigate away from Home). Note: even with Enter
+    // now *required* for any auto-open, a multi-hit query never opens.
     wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
         let (n, r) = flatten_tree(t);
         find_node(&n, r, |n| {
@@ -1549,8 +1560,20 @@ fn e2e_d3_search_auto_open() {
     thread::sleep(Duration::from_millis(50));
     c.apply_events(vec![egui::Event::Text("kangaroo".to_string())])
         .unwrap();
+    let _ = c.settle(16);
+    // Auto-open is now Enter-gated: single-hit results open only when the
+    // user presses Enter (typing alone leaves the list open).
+    {
+        let m = no_mods();
+        c.apply_events(vec![
+            key_event(Key::Enter, true, m),
+            key_event(Key::Enter, false, m),
+        ])
+        .unwrap();
+    }
+    let _ = c.settle(16);
 
-    // Wait for the page to auto-open: the document pane should show
+    // Wait for the page to open: the document pane should show
     // "Beta Unique" as a heading/label value.
     wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
         let (n, r) = flatten_tree(t);
@@ -1568,10 +1591,10 @@ fn e2e_d3_search_auto_open() {
         .is_some()
     })
     .unwrap_or_else(|e| {
-        dump_tree(&mut c, &format!("[d3-B] beta page did not auto-open ({e})"));
-        panic!("[d3-B] single-result query did not auto-open the page (see dump)");
+        dump_tree(&mut c, &format!("[d3-B] beta page did not open on Enter ({e})"));
+        panic!("[d3-B] single-result query did not open on Enter (see dump)");
     });
-    eprintln!("[d3] 'kangaroo' auto-opened the Beta page");
+    eprintln!("[d3] 'kangaroo' opened the Beta page on Enter");
 
     // Verify the beta file is intact (we didn't edit it, just opened it).
     let content = fs::read_to_string(&beta_file).expect("[d3] read beta file");
