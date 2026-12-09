@@ -432,21 +432,39 @@ fn t_toc(db: &Db, args: &Value) -> Result<Value, (String, i32)> {
     let target = pstr(args, "file")?;
     let abs = resolve_and_check(db, target)?;
     let data = read_file(Path::new(&abs))?;
+    let mut items: Vec<Value> = Vec::new();
+    // A well-formed frontmatter frame is a first-class outline row (`ref
+    // "fm"`), exactly like `kb toc` on the same file — delimiters included
+    // in `lines` / `chars`, so an agent can copy the ref straight into
+    // `kb_show {"ref":"fm"}`.
+    if let Some(f) = kb_core::frontmatter::find_fm(&data) {
+        let lines: Vec<String> = String::from_utf8_lossy(&data)
+            .split_inclusive('\n')
+            .map(str::to_string)
+            .collect();
+        let line_start = |n: usize| -> usize { lines.iter().take(n).map(String::len).sum() };
+        let start = line_start(f.open_line);
+        let end = line_start(f.close_line + 1);
+        items.push(json!({
+            "ref": "fm",
+            "level": 0,
+            "title": "frontmatter",
+            "line": f.open_line + 1,
+            "lines": f.close_line + 1 - f.open_line,
+            "chars": end - start
+        }));
+    }
     let doc = Doc::new(data);
-    let items: Vec<Value> = doc
-        .sections
-        .iter()
-        .map(|s| {
-            json!({
-                "ref": s.ref_,
-                "level": s.level,
-                "title": s.title,
-                "line": s.start_line + 1,
-                "lines": s.end_line.saturating_sub(s.start_line),
-                "chars": s.end.saturating_sub(s.start)
-            })
+    items.extend(doc.sections.iter().map(|s| {
+        json!({
+            "ref": s.ref_,
+            "level": s.level,
+            "title": s.title,
+            "line": s.start_line + 1,
+            "lines": s.end_line.saturating_sub(s.start_line),
+            "chars": s.end.saturating_sub(s.start)
         })
-        .collect();
+    }));
     Ok(Value::Array(items))
 }
 
@@ -1208,6 +1226,8 @@ mod tests {
         let v: Value = serde_json::from_str(&resp).unwrap();
         let arr = v["result"].as_array().expect("toc: must be an array");
         assert!(arr.iter().any(|s| s["title"] == "A"), "should contain section A: {arr:?}");
+        // The page has frontmatter → the synthetic `fm` row must lead.
+        assert_eq!(arr.first().and_then(|s| s["ref"].as_str()), Some("fm"), "fm row: {arr:?}");
     }
 
     #[test]
