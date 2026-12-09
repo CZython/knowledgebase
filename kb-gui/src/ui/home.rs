@@ -7,8 +7,8 @@
 //! action buttons (Open existing page, Create new, Open Markdown file).
 //!
 //! The `in-flight` + `q_match` machinery lives in `app.rs`
-//! (`home_search_in_flight` + `tick_home_search`); this module is pure
-//! paint + intent routing.
+//! (`home_search_query` / `home_search_pending` + `tick_home_search`); this
+//! module is pure paint + intent routing.
 
 use eframe::egui;
 
@@ -20,7 +20,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
     // the mutable calls below (`state_mut`, `open_page`) don't fight a still
     // -live borrow.
     let query = app.state().search.query.clone();
-    let searching = app.home_search_in_flight().is_some();
+    let searching = app.home_search_pending();
     let rows: Vec<crate::state::SearchHit> = app.state().search.rows.clone();
     let has_results = !rows.is_empty();
     // A modal over the shell owns keyboard focus; the Home field must not

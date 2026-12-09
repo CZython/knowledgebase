@@ -44,29 +44,20 @@ pub struct App {
     max_frames: u32,
     /// The frame counter for the `max_frames` quit.
     frames: u32,
-    /// The most recent Home-fired `Cmd::Search` query, if the result has
-    /// not arrived yet (`Some(q)` = in flight; `None` = idle). The worker
-    /// is a single thread that handles one `Cmd::Search` at a time, so
-    /// at most one Home query is in flight at any moment.
+    /// The latest Home-fired `Cmd::Search` query.
     ///
-    /// Two invariants that make this a single `Option<String>` enough for
-    /// correct live-search (no `Instant` debounce needed: the worker is
-    /// sequential and `q_match` in the fold discards stale results):
+    /// Set when `tick_home_search` dispatches, and deliberately kept after
+    /// the result lands: an idle frame must not re-dispatch the same text
+    /// forever. It differs from `state.search.query` only when the user has
+    /// typed again, which is the sole dispatch condition.
     ///
-    /// 1. **`App::tick_home_search`** never dispatches when
-    ///    `home_search_in_flight == Some(current_home_text)` — the current
-    ///    query is already running. (If it differs from the current text,
-    ///    the in-flight query is stale and we supersede it.)
-    ///
-    /// 2. **`App::fold_event`** for `Evt::SearchResults` only auto-opens a
-    ///    single-row result when `home_search_in_flight == Some(query)` —
-    ///    i.e. the result was the last query the user typed. (A *stale*
-    ///    result — the user has already typed past it — is stored in
-    ///    `state.search.rows` but does *not* open.)
-    ///
-    /// Both invariants read only the `String`, so there is no clock to
-    /// race and no `Duration` to tune.
-    home_search_in_flight: Option<String>,
+    /// **Never** write `state.search.query` from a search result — the
+    /// field is the user's live text, and a stale result overwriting it is
+    /// what made Home search appear to lose characters while typing.
+    home_search_query: Option<String>,
+    /// `true` while the worker has not answered `home_search_query` yet.
+    /// The Home screen uses this for its "Searching…" placeholder.
+    home_search_pending: bool,
     /// Cached WYSIWYG resolution for the currently-open page body (the
     /// expensive parse + splicable-span solve). Keyed by the open-page body
     /// bytes; recycles on every idle frame so steady-state paint is ~1–2 ms
@@ -90,7 +81,8 @@ impl App {
             last_warn: None,
             max_frames: 0,
             frames: 0,
-            home_search_in_flight: None,
+            home_search_query: None,
+            home_search_pending: false,
             wysiwyg_cache: None,
         }
     }
@@ -286,24 +278,19 @@ impl App {
     /// The Home screen's live-search dispatch. Called **every frame** from
     /// `eframe::App::ui` (cheap when idle).
     ///
-    /// `home_search_in_flight: Option<String>` is the single state:
-    /// `Some(q)` = a `Cmd::Search` for query `q` is in flight; `None` =
-    /// idle. The worker is a single thread that processes one command at
-    /// a time, so:
+    /// `home_search_query` is the latest dispatched query and
+    /// `home_search_pending` says whether its result is still outstanding.
+    /// The worker is a single thread that processes one command at a time:
     ///
-    /// - **Not on Home** → clear any stale `Some(q)` (a result from before
-    ///   we left Home is stale from the user's view; a later Home visit
-    ///   re-fires fresh).
-    /// - **Idle + non-empty Home text** → dispatch and remember the query.
-    /// - **In flight + same text** → wait (we already have the answer
-    ///   running; re-dispatching would just queue a redundant SQL).
-    /// - **In flight + different text** → *cancel* the old (we know its
-    ///   result is going to arrive and the fold will consume it; the next
-    ///   keystroke's tick will re-fire if the text has changed again) and
-    ///   dispatch the new query. We do this instead of suppressing because
-    ///   the user is actively typing and the *latest* query is the one
-    ///   they care about; the older result is harmless when it lands
-    ///   (the fold stores it and the next tick supersedes it).
+    /// - **Not on Home** → forget both (a later Home visit fires fresh).
+    /// - **Empty Home text** → forget both.
+    /// - **Latest query == current text** → wait for the result, or use the
+    ///   already-applied result. Re-dispatching here would loop forever
+    ///   after every result.
+    /// - **Latest query != current text** → dispatch the new query. The
+    ///   worker is sequential, so the older result may still arrive first;
+    ///   the fold ignores it because its query no longer matches the live
+    ///   text.
     ///
     /// The "single result → auto-open" rule lives in the `Evt::SearchResults`
     /// fold (see `App::fold_event`), so a unit test of that fold exercises
@@ -314,38 +301,43 @@ impl App {
             && st.launch.is_home()
             && matches!(&st.phase, crate::state::Phase::Ready);
         if !on_home {
-            if self.home_search_in_flight.is_some() {
-                self.home_search_in_flight = None;
-            }
+            self.home_search_query = None;
+            self.home_search_pending = false;
             return;
         }
         // The Home text field is bound to `state.search.query`. (We don't
         // have a second field for Home specifically — the same query state is
         // used by the Cmd+K overlay, and the Home dispatch below is the one
         // that turns it into a live search.)
-        let home_text = st.search.query.trim();
+        let home_text = st.search.query.trim().to_string();
         if home_text.is_empty() {
-            // No query: drop any in-flight stale (the rows stay rendered but
+            // No query: drop any pending search (the rows stay rendered but
             // we're not "actively searching" for anything).
-            self.home_search_in_flight = None;
+            self.home_search_query = None;
+            self.home_search_pending = false;
             return;
         }
-        // Already in flight for exactly this text → SQL is running, wait.
-        if self.home_search_in_flight.as_deref() == Some(home_text) {
+        // Already dispatched for exactly this text → its result is running
+        // or already applied; in either case an idle frame must not
+        // re-dispatch it.
+        if self.home_search_query.as_deref() == Some(home_text.as_str()) {
             return;
         }
-        // In flight for a *stale* query (or idle) → dispatch the current
-        // text. The worker is sequential; the stale result will arrive and
-        // the `q_match` check in the fold will not act on it.
-        let query = home_text.to_string();
-        self.home_search_in_flight = Some(query.clone());
+        // Supersede the previous query. Its result is harmless: the fold
+        // ignores results whose query != the live text.
+        self.home_search_query = Some(home_text.clone());
+        self.home_search_pending = true;
         if let Some(worker) = &self.worker {
             // Unscoped Home search (Home is the global surface; rail scope
             // does not apply here). Worker does the SQL off-thread.
-            worker.send(data::Cmd::Search { query, scope: None });
+            worker.send(data::Cmd::Search {
+                query: home_text,
+                scope: None,
+            });
         } else {
             // Worker not up yet (frame 0). Reset; a later tick will fire.
-            self.home_search_in_flight = None;
+            self.home_search_query = None;
+            self.home_search_pending = false;
         }
     }
 
@@ -360,12 +352,11 @@ impl App {
         &self.last_warn
     }
 
-    /// The Home screen's in-flight `Cmd::Search` query, if any. `Some(q)`
-    /// means a search for `q` has been dispatched and is awaiting its
-    /// result — the Home screen shows a "Searching…" placeholder while
-    /// this is `Some(_)` and the results list is empty.
-    pub fn home_search_in_flight(&self) -> &Option<String> {
-        &self.home_search_in_flight
+    /// `true` while the latest Home-fired `Cmd::Search` has not produced
+    /// its result yet. The Home screen shows a "Searching…" placeholder
+    /// while this is true and the results list is empty.
+    pub fn home_search_pending(&self) -> bool {
+        self.home_search_pending
     }
 
     /// Toggle the `Cmd+K` search overlay. If it is already open, close it;
@@ -1175,8 +1166,9 @@ impl eframe::App for App {
 
         // 1) Poll worker events (non-blocking; the empty case is normal).
         //    *Before* the Home-search debounce, because a result landing in
-        //    this very frame is what clears `home_search_in_flight` and lets
-        //    the next dispatch (if the user has typed more) go through.
+        //    this very frame clears `home_search_pending` and marks its query
+        //    as answered; the next dispatch happens only when the text
+        //    differs.
         if let Some(worker) = &self.worker {
             for evt in worker.recv() {
                 self.fold_event(evt);
@@ -1388,53 +1380,49 @@ impl App {
                 rows,
                 missing_tag,
             } => {
-                // The search results arrived. Update the overlay's state
-                // *only* if the overlay is still open — a stale result
-                // from a closed overlay (e.g. the user opened it, typed a
-                // query, navigated into a page, and came back) should not
-                // clobber the in-progress rows.
-                //
-                // The rule per PLAN-GUI §6.8: "search results keep their
-                // state when navigating into a page and back" — we keep
-                // *our* state, which means the *next* time one lands we
-                // overwrite it (the worker only sends one SearchResults per
-                // Search command).
-                // The rule per the task: "if there was only one result, open
-                // that directly" — but *only* for a Home-fired search. The
-                // Cmd+K overlay has its own Enter-to-open (and the field is
-                // focused), so we must not also auto-open when `q_match` is
-                // false (a Cmd+K query lands here too). Compute the decision
-                // up-front from parameters (no state borrows yet).
+                // Results arrive in worker order, which may be older than
+                // the text in the field (the user kept typing while the
+                // query was running). A result whose query is no longer the
+                // live text is stale: ignore it completely, including for
+                // the row list. In particular, never write `q` back into
+                // `state.search.query` — that field is the user's live
+                // input, and restoring an older value here is what made the
+                // Home field lose characters on every result.
                 let q = query;
+                let current = self.state.search.query.trim().to_string();
+                if q != current {
+                    return;
+                }
                 let single_abs: Option<String> = rows.first().map(|r| r.abs_path.clone());
                 let single = rows.len() == 1;
-                let in_flight_q = self.home_search_in_flight.clone();
-                let q_match = in_flight_q.as_deref() == Some(q.as_str());
+                let q_match = self.home_search_query.as_deref() == Some(q.as_str());
                 let on_home = self.state.selected_page.is_none()
                     && self.state.launch.is_home()
                     && matches!(&self.state.phase, crate::state::Phase::Ready);
                 // State writes: all the `search` writes happen while we hold
-                // no other borrows.
+                // no other borrows. Note the deliberate absence of
+                // `s.query = ...`.
                 {
                     let s = &mut self.state.search;
-                    s.query = q.clone();
                     s.scope = scope;
                     s.rows = rows;
                     s.missing_tag = missing_tag;
                     s.cursor = 0;
                 }
-                // Now the single-result auto-open (the rule). Done *after*
-                // the state writes so `open_page` can take its own borrows.
-                if on_home && q_match && single {
-                    if let Some(abs) = single_abs {
-                        self.open_page(&abs);
+                self.home_search_pending = false;
+                if on_home {
+                    // Keep the dispatched-query sentinel so an idle frame
+                    // does not re-dispatch the same query forever. Clear it
+                    // only when the text changes (in `tick_home_search`).
+                    self.home_search_query = Some(q);
+                    // The single-result auto-open applies only to a live
+                    // Home search, not to the Cmd+K overlay (which has its
+                    // own Enter-to-open and must keep showing its list).
+                    if q_match && single && !self.state.search.open {
+                        if let Some(abs) = single_abs {
+                            self.open_page(&abs);
+                        }
                     }
-                    self.home_search_in_flight = None;
-                } else {
-                    // Multi / zero-row: the rows stay on the display; clear
-                    // the flag so `tick_home_search` can fire on the next
-                    // keystroke.
-                    self.home_search_in_flight = None;
                 }
             }
             data::Evt::Page {
@@ -1854,5 +1842,128 @@ mod g6_2_tests {
             "/r2",
             "empty root skipped, next non-empty wins"
         );
+    }
+}
+
+#[cfg(test)]
+mod home_search_tests {
+    use super::*;
+
+    fn home_app() -> App {
+        let mut app = App::new(None, LaunchRoute::Home, ThemeChoice::Light);
+        app.state_mut().phase = crate::state::Phase::Ready;
+        app
+    }
+
+    fn hit(abs: &str) -> crate::state::SearchHit {
+        crate::state::SearchHit {
+            abs_path: abs.into(),
+            id: "note:x".into(),
+            type_: "note".into(),
+            title: Some("x".into()),
+            description: None,
+            rel_path: "x.md".into(),
+            gates: String::new(),
+            uuid: String::new(),
+            uuid_short: String::new(),
+            score: None,
+        }
+    }
+
+    /// A result for an older query must not roll the live text (or the row
+    /// list) back — the bug where Home appeared to drop typed characters.
+    #[test]
+    fn stale_result_does_not_clobber_live_query() {
+        let mut app = home_app();
+        app.state_mut().search.query = "abc".into();
+        app.home_search_query = Some("abc".into());
+        app.home_search_pending = true;
+
+        app.fold_event(data::Evt::SearchResults {
+            query: "a".into(),
+            scope: None,
+            rows: vec![hit("/r/a.md")],
+            missing_tag: None,
+        });
+
+        assert_eq!(app.state().search.query, "abc");
+        assert!(app.state().search.rows.is_empty());
+        assert_eq!(app.home_search_query.as_deref(), Some("abc"));
+        assert!(app.home_search_pending);
+    }
+
+    /// The current result lands without rewriting the text, clears the
+    /// placeholder, and keeps the dispatched-query sentinel so idle frames
+    /// do not search again.
+    #[test]
+    fn current_result_keeps_text_and_marks_answered() {
+        let mut app = home_app();
+        app.state_mut().search.query = "abc".into();
+        app.home_search_query = Some("abc".into());
+        app.home_search_pending = true;
+
+        app.fold_event(data::Evt::SearchResults {
+            query: "abc".into(),
+            scope: None,
+            rows: vec![hit("/r/a.md"), hit("/r/b.md")],
+            missing_tag: None,
+        });
+
+        assert_eq!(app.state().search.query, "abc");
+        assert_eq!(app.state().search.rows.len(), 2);
+        assert_eq!(app.home_search_query.as_deref(), Some("abc"));
+        assert!(!app.home_search_pending);
+        assert!(app.state().selected_page.is_none(), "multi ⇒ no auto-open");
+    }
+
+    /// The single-result auto-open still works, but only for the live Home
+    /// search (not while the Cmd+K overlay owns the screen).
+    #[test]
+    fn single_result_auto_opens_only_for_home_search() {
+        let mut app = home_app();
+        app.state_mut().search.query = "unique".into();
+        app.home_search_query = Some("unique".into());
+        app.home_search_pending = true;
+        app.fold_event(data::Evt::SearchResults {
+            query: "unique".into(),
+            scope: None,
+            rows: vec![hit("/r/only.md")],
+            missing_tag: None,
+        });
+        assert_eq!(app.state().selected_page.as_deref(), Some("/r/only.md"));
+        assert_eq!(app.state().search.query, "unique");
+
+        let mut app = home_app();
+        app.state_mut().search.query = "unique".into();
+        app.state_mut().search.open = true;
+        app.home_search_query = Some("unique".into());
+        app.home_search_pending = true;
+        app.fold_event(data::Evt::SearchResults {
+            query: "unique".into(),
+            scope: None,
+            rows: vec![hit("/r/only.md")],
+            missing_tag: None,
+        });
+        assert!(
+            app.state().selected_page.is_none(),
+            "overlay keeps its list; no auto-open behind it"
+        );
+        assert_eq!(app.state().search.rows.len(), 1);
+        assert_eq!(app.state().search.query, "unique");
+    }
+
+    /// An already-answered query is not dispatched again on the next idle
+    /// frame (the worker-less app would reset it to `None` if it tried).
+    #[test]
+    fn idle_tick_does_not_redispatch_answered_query() {
+        let mut app = home_app();
+        app.state_mut().search.query = "abc".into();
+        app.home_search_query = Some("abc".into());
+        app.home_search_pending = false;
+
+        egui::__run_test_ui(|ui| app.tick_home_search(ui));
+
+        assert_eq!(app.home_search_query.as_deref(), Some("abc"));
+        assert!(!app.home_search_pending);
     }
 }
