@@ -158,14 +158,17 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
 
 ## D. Live-Home-search dispatch (done; needs the e2e)
 
-- [x] D1 — `tick_home_search` never re-dispatches while the same query is in
-  flight (`app.rs:334`), and drops in-flight on leaving Home / when the text
-  is cleared.
-- [x] D2 — `fold_event` `Evt::SearchResults` only auto-opens a single-row
-  result when `on_home && q_match && single` (`app.rs:1423`) — `q_match` is
-  `home_search_in_flight == Some(query)`, so a stale superseded result does
-  *not* auto-open, and the Cmd+K overlay (focus-driven Enter-to-open) is not
-  double-opened.
+- [x] D1 — `tick_home_search` dispatches only when the live text differs from
+  `home_search_query`; the sentinel is kept after the result lands (so an idle
+  frame cannot re-fire the same SQL), and both it and `home_search_pending`
+  drop on leaving Home / when the text is cleared.
+- [x] D2 — `fold_event` `Evt::SearchResults` ignores results whose query no
+  longer matches the live text, and **never writes the result query back into
+  `state.search.query`** (that rollback made Home lose typed characters). It
+  only auto-opens a single-row result when
+  `on_home && q_match && single && !search.open`; `q_match` is
+  `home_search_query == Some(query)`, so the Cmd+K overlay (focus-driven
+  Enter-to-open) is not double-opened.
 - [x] D3 — **Two-sequential-search e2e:** type query A (lands N results),
   immediately type query B; assert the UI shows B's rows, that A's stale
   single-row result did *not* auto-open, and B's single-row result *did*.
