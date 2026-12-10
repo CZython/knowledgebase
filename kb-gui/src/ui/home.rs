@@ -38,6 +38,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
     // Vertically centre it while there are no results yet (the "launch
     // screen" look). Once results exist we top-align so the list has room
     // to scroll. `est` is a rough height of the block below.
+    let _t_header = std::time::Instant::now();
     if !has_results {
         let est = 140.0; // heading + field + action row + gaps
         let avail = ui.available_height();
@@ -116,18 +117,26 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
             crate::ui::welcome::picker_open_file(app);
         }
     });
+    if crate::phase_profile_enabled() {
+        crate::record_phase_us("home:header_block", _t_header.elapsed().as_micros());
+    }
 
     // --- Results / placeholders -----------------------------------------
     ui.add_space(14.0);
     if has_results {
+        let _t_rows = std::time::Instant::now();
         if rows.len() == 1 {
             ui.weak("1 match");
         } else {
             ui.weak(format!("{} matches", rows.len()));
         }
         ui.add_space(4.0);
+        // Fill the remaining panel height (post-header) instead of a fixed
+        // 360 px cap — on a short/tall window the old clamp either wasted
+        // the vertical space the list could use or stranded rows below the
+        // visible area.
         egui::ScrollArea::vertical()
-            .max_height(360.0)
+            .max_height(ui.available_height())
             .show(ui, |ui| {
                 for hit in &rows {
                     let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
@@ -142,6 +151,9 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
                     ui.add_space(3.0);
                 }
             });
+        if crate::phase_profile_enabled() {
+            crate::record_phase_us("home:result_rows", _t_rows.elapsed().as_micros());
+        }
     } else if searching {
         ui.weak("Searching…");
     } else if !query.trim().is_empty() {

@@ -1190,17 +1190,25 @@ impl eframe::App for App {
         //    this very frame clears `home_search_pending` and marks its query
         //    as answered; the next dispatch happens only when the text
         //    differs.
+        let _t_recv = std::time::Instant::now();
         if let Some(worker) = &self.worker {
             for evt in worker.recv() {
                 self.fold_event(evt);
             }
+        }
+        if crate::phase_profile_enabled() {
+            crate::record_phase_us("app:worker_recv+fold", _t_recv.elapsed().as_micros());
         }
 
         // 1b) Home-screen live-search debounce. Cheap when not on Home
         //     (early return). On Home, may dispatch a new `Cmd::Search`
         //     (the worker does the SQL off-thread; we only see results
         //     via the `Evt::SearchResults` fold above).
+        let _t_tick = std::time::Instant::now();
         self.tick_home_search(ui);
+        if crate::phase_profile_enabled() {
+            crate::record_phase_us("app:tick_home_search", _t_tick.elapsed().as_micros());
+        }
 
         // 2) Process global keyboard shortcuts *before* the UI repaint so
         //    they take precedence over any per-pane focus handling.
@@ -1209,7 +1217,11 @@ impl eframe::App for App {
         // 3) Paint the shell (Welcome / Home / browse / preview) + the
         //    search overlay on top (`search::paint_if_open` is a no-op
         //    when the overlay is closed).
+        let _t_paint = std::time::Instant::now();
         crate::ui::paint(self, ui);
+        if crate::phase_profile_enabled() {
+            crate::record_phase_us("app:paint_all", _t_paint.elapsed().as_micros());
+        }
 
         // 4) First-frame bookkeeping: on the very first `update` call,
         //    after the shell has been laid out, spawn the worker and kick

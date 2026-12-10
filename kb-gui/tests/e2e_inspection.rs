@@ -153,19 +153,35 @@ fn spawn_gui(db_path: &PathBuf) -> Result<(GuiProcess, u16), String> {
         return Err(format!("kb-gui binary not found at {gui:?}"));
     }
     let port = free_port();
-    let mut child = Command::new(&gui)
+    // Stderr: drain to a **file** when the test parent set `E2E_STDERR_FILE`
+    // (lets a developer `tail -f` the `SLOW FRAME` phase dumps live),
+    // otherwise `Stdio::null()`.
+    let stderr_pty: Stdio = if let Ok(f) = std::env::var("E2E_STDERR_FILE") {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&f)
+            .unwrap();
+        Stdio::from(file)
+    } else {
+        Stdio::null()
+    };
+
+    // Forward `KB_GUI_SLOW_MS` (and arm `--frame-times`) when the parent
+    // test set them — that is what fires the live `SLOW FRAME` per-phase
+    // dumps in the child's stderr.
+    let mut child_cmd = Command::new(&gui);
+    child_cmd
         .env("DISPLAY", &display)
         .env("EGUI_INSPECTION", format!("127.0.0.1:{port}"))
         .arg("--db")
         .arg(db_path)
-        // Stderr is *piped* by `Command` by default; we never read it here —
-        // a full pipe buffer would eventually block the child on a write.
-        // `Stdio::null()` is the safe "drain" (we don't need the bytes; the
-        // inspection wire carries the diagnostic signal we act on).
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
+        .stderr(stderr_pty);
+    if let Some(v) = std::env::var_os("KB_GUI_SLOW_MS") {
+        child_cmd.arg("--frame-times").env("KB_GUI_SLOW_MS", v);
+    }
+    let mut child = child_cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -1608,5 +1624,109 @@ fn e2e_d3_search_auto_open() {
     eprintln!("[d3] PASS — e2e_d3_search_auto_open");
 
     drop(gui_b);
+    drop(c);
+}
+
+// --- Real-DB smoke test ----------------------------------------------------
+
+/// Drive typing "do" against the user's **real** corpus (via
+/// `KB_GUI_REAL_DB=<path>`), which is the workload that produces the
+/// "not responding" lag. Prints the frame breakdown to stderr so the
+/// developer can watch with `--nocapture`.
+#[test]
+fn e2e_real_db_typing() {
+    let real_db = match std::env::var("KB_GUI_REAL_DB") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => {
+            eprintln!("[real] KB_GUI_REAL_DB unset — skipping");
+            return;
+        }
+    };
+    if !real_db.exists() {
+        eprintln!("[real] {real_db:?} not found — skipping");
+        return;
+    }
+    eprintln!("[real] using real DB: {real_db:?}");
+
+    let (gui, port) = match spawn_gui(&real_db) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[real] {msg} — skipping");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[real] connect: {msg} — skipping");
+            return;
+        }
+    };
+
+    // Wait for Home + search field.
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[real] home not ready ({e})"));
+        panic!("[real] home screen did not appear (see dump)");
+    });
+    eprintln!("[real] home ready");
+
+    let (nodes, root) = flatten_tree(&tree);
+    let sf = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[real] search field");
+    let sf_b = nodes.get(&sf).unwrap().bounds().unwrap();
+    let sf_centre = rect_centre(&sf_b);
+
+    // Focus the search field.
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, sf_centre);
+        c.apply_events(evs).unwrap();
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    // Type "do" char-by-char (30-50 ms inter-stroke, i.e. a real typing
+    // rhythm — not one batched `Text("do")` event, which would only ever
+    // fire one `Cmd::Search`). This is the exact keystroke pattern that
+    // produced the "not responding" reports.
+    for ch in "do".chars() {
+        c.apply_events(vec![egui::Event::Text(ch.to_string())])
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+    }
+    eprintln!("[real] typed 'do' one char at a time");
+    let _ = c.settle(24);
+
+    // Count the visible result rows (the header shows "<n> matches").
+    if let Ok(tree) = c.tree() {
+        let (n, r) = flatten_tree(&tree);
+        let count = find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::Label
+                && n.value().map(|v| v.contains("match")).unwrap_or(false)
+        })
+        .and_then(|id| {
+            let v = n.get(&id)?.value()?.to_string();
+            let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .unwrap_or(0);
+        eprintln!("[real] 'do' → {count} result rows (see stderr for slow-frame breakdown)");
+    } else {
+        eprintln!("[real] could not read tree after typing 'do'");
+    }
+
+    eprintln!("[real] PASS — e2e_real_db_typing (no assertions; watch [frame] stderr)");
+
+    drop(gui);
     drop(c);
 }

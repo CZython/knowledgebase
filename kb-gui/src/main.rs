@@ -38,10 +38,54 @@ fn process_start() -> Instant {
 /// — the push is a single word into a `Vec`; the lock is held for nanoseconds).
 static FRAME_TIMES: OnceLock<Mutex<Vec<u128>>> = OnceLock::new();
 
-/// Record one frame's app-side cost.
+/// Record one frame's app-side cost. When `KB_GUI_SLOW_MS` is set and the
+/// frame exceeds the threshold, prints the current phase breakdown so the
+/// user can see where the slow frame went *live on stderr*.
 pub(crate) fn record_frame_us(us: u128) {
-    let mut v = FRAME_TIMES.get_or_init(Default::default).lock().unwrap();
-    v.push(us);
+    {
+        let mut v = FRAME_TIMES.get_or_init(Default::default).lock().unwrap();
+        v.push(us);
+    }
+    if PHASE_TIMINGS.get().is_none() {
+        return;
+    }
+    let Some(threshold_ms) = slow_ms_env() else {
+        return;
+    };
+    let threshold_us = threshold_ms as u128 * 1_000;
+    if us >= threshold_us {
+        eprintln!("[kb-gui] SLOW FRAME: {}us (>= {}ms)", us, threshold_ms);
+        // Print the phase breakdown *directly to stderr* (the report
+        // function writes to stdout to satisfy the benchmark test that
+        // greps the child's output).
+        if let Some(m) = PHASE_TIMINGS.get().map(|m| m.lock().unwrap()) {
+            for (name, (total_us, count)) in m.iter() {
+                let avg_us = total_us / (*count as u128).max(1);
+                eprintln!("[kb-gui] phase {name}: total={total_us}us calls={count} avg={avg_us}us");
+            }
+        }
+    }
+    // Reset the per-frame phase window unconditionally (each frame has its
+    // own cost; we don't want to leak into the next). The `--frame-times`
+    // report at shutdown reads the cumulative `FRAME_TIMES` for the whole
+    // session, so the per-frame reset here doesn't lose anything.
+    PHASE_TIMINGS.get().unwrap().lock().unwrap().clear();
+}
+
+/// If `KB_GUI_SLOW_MS` is set to an integer >= 1, treat it as the
+/// per-frame threshold (in milliseconds) above which `record_frame_us`
+/// prints the current phase breakdown to stderr and clears it.
+///
+/// Read once per process (the env doesn't change under us) and cached in a
+/// static — `record_frame_us` is on the hot path.
+fn slow_ms_env() -> Option<u64> {
+    static SLOW_MS: OnceLock<Option<u64>> = OnceLock::new();
+    *SLOW_MS.get_or_init(|| {
+        std::env::var_os("KB_GUI_SLOW_MS")
+            .and_then(|o| o.to_str().map(str::to_owned))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+    })
 }
 
 /// `(frames, min_us, p50_us, p95_us, max_us)` for the recorded frames.
@@ -231,7 +275,9 @@ pub(crate) fn record_first_frame() {
 pub fn main() {
     let args = Args::parse();
     let want_report = args.startup_report || trace_startup();
-    if args.frame_times {
+    // Arm the phase profile when the user wants frame stats OR explicitly
+    // opted into the slow-frame logger (via `KB_GUI_SLOW_MS`).
+    if args.frame_times || std::env::var_os("KB_GUI_SLOW_MS").is_some() {
         crate::arm_phase_profile();
     }
 
