@@ -184,7 +184,49 @@ becomes a `TextEdit`; commit fires **on every keystroke** (span-isolated);
 
 ---
 
-## E. Definition of done (full gate, every change)
+## E. WYSIWYG line-editing regressions (#1 / #2 / #3)
+
+Three related read/edit-mode bugs in the Formatted view, fixed together
+(same root-cause area: the read-mode click routing and the Enter path):
+
+- [x] E1 (#1) — "can't edit a line". Root cause: in `block_edit::paint`,
+  non-container splicable blocks in read mode were rich-rendered as *one*
+  block with a single `line_interact` target over the block's whole rect, so
+  every click resolved to the line's `first_pos` and only line 1 was
+  reachable. Fix: non-container blocks now route through `paint_container`
+  (like the container path already did), so each source line gets its own
+  verbatim monospace label + individual click target; double-clicking line *k*
+  opens line *k*.
+- [x] E2 (#2) — "edit always opens row 1". Same root cause / same fix as E1:
+  per-line click targets mean the clicked line is the line that opens, not the
+  block's first line. (Re-verify with `e2e_c4_edit_navigation`, which doubles
+  into a line and asserts the opened editor shows that line's text — the
+  regression that used to land on `first_pos` regardless of the click's
+  source line.)
+- [x] E3 (#3) — "Enter inserts a new row of matching type". Root cause: the
+  read/edit-mode Enter path in `paint_container` only retargeted to the *next
+  existing* editable line (or closed) — it never created a new line. Fix: on
+  Enter, if the open line's block kind has a continuation skeleton (list item,
+  quote line, table row) the Edit-mode path commits the current text **plus a
+  new skeleton line** (`splice::continuation_line` → `list_skeleton` /
+  `quote_skeleton`): bullet `"- "` (or `"- [ ] "` for a task — new tasks are
+  always *unchecked*), ordered `"{n+1}. "`, quote `">"` (depth preserved).
+  Retargets the editor to the inserted line. Paragraphs / headings / code have
+  no skeleton and keep the old walk-to-next / close behaviour.
+  - Pure helpers `list_skeleton`, `quote_skeleton`, `continuation_line` live
+    in `splice.rs` with unit tests (`list_skeleton_*`, `quote_skeleton_*`,
+    `continuation_line_*`, `splice_emits_two_lines_from_a_skeleton_commit`).
+
+- [~] E4 — e2e for E3: the stale comment in `e2e_inspection.rs` (near
+  "BUG 3 (Enter = new-block split)") claims 4 `split_paragraph_*` unit tests
+  cover this; those tests do **not** exist (the `split_paragraph` symbol is
+  gone). Re-point that comment at the F3 helpers/tests above, and add a GUI e2e
+  (open a list line, Enter, assert a new empty list line appears and the caret
+  is in it) when the focus-after-retarget path is verified live.
+
+---
+
+## F. Definition of done (full gate, every change)
 
 ```sh
 cargo build --release -p kb-gui

@@ -215,21 +215,25 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         }
         edit_pos += sub_positions.len();
 
+        // Every splicable root block is painted the same way, containers and
+        // non-containers alike: one verbatim single-line field per source line.
+        // In read mode each line is a monospace label with its own click target
+        // (single-click selects, double-click opens that line); in edit mode
+        // the active line is a `TextEdit` and the rest stay labels. This is
+        // the C1+B2 "one source line = one edit field" contract, and it is
+        // what fixes the two regressions the old rich-read path had for
+        // non-container blocks:
+        //   - Bug #1 (can't edit a line): every line of the block got a
+        //     distinct click target, not a single rect over the whole block.
+        //   - Bug #2 (edit opens row 1): a click on line *k* opens line *k*,
+        //     not always `first_pos` as the old whole-block rect routed to.
+        //
+        // The rich checklist read-mode path (B1) stays special: its click
+        // target is the *checkbox glyph*, not the text, so a per-line monospace
+        // label would hide the toggle affordance. It is entered before the
+        // generic path and skips the generic path on its way out (`continue`).
         let first_pos = sub_positions[0];
         let first_kind = &edits[first_pos].kind;
-        // Container sub-units (loose list item / quote line / table row) are
-        // always painted per-unit. Everything else is a *line-based* root
-        // block: each source line is its own edit field (C1), and read mode
-        // still rich-renders the whole block until one of its lines is opened.
-        let is_container = matches!(
-            first_kind,
-            BlockKind::ListItem | BlockKind::QuoteLine | BlockKind::TableRow
-        );
-        if is_container {
-            paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
-            continue;
-        }
-
         let block_in_edit = editing.is_some_and(|e| sub_positions.contains(&e));
 
         // B1: a tight List with ≥1 task item is a *checklist*: read mode shows
@@ -254,31 +258,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             continue;
         }
 
-        if block_in_edit {
-            // Edit mode: the whole block becomes a stack of one single-line
-            // raw-source field per source line. Only the active line is a
-            // `TextEdit`; the rest are monospace labels with click targets, so
-            // the user can retarget the editor by clicking any line and
-            // Up/Down walks the source line by line.
-            paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
-        } else {
-            // READ MODE (C0): rich-render the block, wrap in a selection
-            // highlight Frame (if selected), and overlay a click target
-            // (single-click selects, double-click opens the *first* source
-            // line of the block; the rest are reachable with Up/Down).
-            let selected = app.state().wysiwyg_selected;
-            let frame = frame_for_selection(ui, selected, first_pos);
-            let scope = frame.show(ui, |ui| {
-                let mut handler = link_handler(app);
-                render::paint_single_with(ui, &doc, idx, &mut handler);
-            });
-            let block_rect = scope.response.rect;
-            let clickable =
-                line_interact(ui, app, block_rect, ("be_line", idx), first_pos, editing);
-            if clickable.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
+        paint_container(ui, app, &prefix, &md_body, &edits, &sub_positions, editing);
     }
     // NOTE on `wysiwyg_focus_grab`: it is a one-shot flag *consumed* by
     // `paint_widget` (which clears it when it applies `request_focus`). We do
@@ -515,18 +495,54 @@ fn paint_container(
             let mut text = pre_text.clone();
             let salt: (usize, usize) = (edit.root_idx, app.state().wysiwyg_split_gen);
             let resp = paint_widget(ui, app, salt, &mut text, edit, *flat_pos);
-            if text != pre_text {
-                commit(app, prefix, md_body, edit, &text);
-            }
-            // Single-line fields surrender focus on Enter; treat that as
-            // "move to the next source line" (the line-oriented equivalent of
-            // the old in-field newline).
-            if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
-                if *flat_pos + 1 < edits.len() {
+            // Single-line fields surrender focus on Enter. Two possible
+            // outcomes:
+            //   (a) A continuation line exists for this block kind (a list,
+            //       quote, or table row): insert a new skeleton line (a blank
+            //       `"- "` / `">"` / table-cell placeholder) *after* the
+            //       current source line and retarget the editor to the new
+            //       line. The old line's text is committed first so the user's
+            //       keystrokes survive the body rewrite, then the new line is
+            //       spliced in with `text + '\n' + skel` — splice's
+            //       trailing-newline preservation ensures the old and new
+            //       lines end up as two distinct source lines.
+            //   (b) No continuation: walk to the next editable line (the old
+            //       "Enter = move to next line" behaviour), or close the
+            //       editor if this is the last line.
+            let enter_pressed = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
+            if enter_pressed {
+                if let Some(skel) = super::splice::continuation_line(&edit.kind, &text) {
+                    // (a) New continuation line. [`splice`] writes the
+                    // replacement followed by the original span's trailing
+                    // `\n` (if any) and whatever comes after — so writing
+                    // `text + '\n' + skel` into a line that *has* a trailing
+                    // newline emits:
+                    //     <text>\n<skel>\n
+                    // i.e. two well-formed source lines, with the skeleton
+                    // landing on its own line. The cache re-derives next
+                    // frame keyed on the new body; the inserted line sits
+                    // at `flat_pos + 1` in the new `edits` (same sub-unit
+                    // count +1, same ordering). Retarget the editor to that
+                    // index so the caret lands in the new skeleton line with
+                    // focus-grab (see `open_editor` / `retarget_editor`).
+                    commit(app, prefix, md_body, edit, &format!("{text}\n{skel}"));
                     retarget_editor(app, *flat_pos + 1);
                 } else {
-                    close_editor_if_dirty(app);
+                    // (b) No continuation (paragraph, heading, code, etc.):
+                    // keep the old C2 rule — walk to the next editable line,
+                    // or close the editor at the end of `edits`.
+                    if *flat_pos + 1 < edits.len() {
+                        retarget_editor(app, *flat_pos + 1);
+                    } else {
+                        close_editor_if_dirty(app);
+                    }
                 }
+            } else if text != pre_text {
+                // Live commit: every keystroke splices the new line text
+                // into the body so the cached resolution / render reflects
+                // the change immediately (the "commit on every keystroke"
+                // model the rest of the app expects).
+                commit(app, prefix, md_body, edit, &text);
             }
             if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
                 close_editor_if_dirty(app);
