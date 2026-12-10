@@ -793,6 +793,64 @@ pub(crate) fn toggle_task_in_source_line(line: &str) -> Option<String> {
     Some(out)
 }
 
+/// The marker skeleton (continuation prefix) for a **new** list line of the
+/// same kind as `line`:
+///   - bullet  → `"<bullet> "` (preserves the user's `-` / `*` / `+`)
+///   - task    → `"<bullet> [ ] "` (new items are always *unchecked*)
+///   - ordered → `"<N+1>. "` (incremented, e.g. `1. ` → `2. `)
+///
+/// Returns `None` for a non-list line.
+///
+/// Pure over the source line bytes — no DOM needed, so the GUI code can call
+/// this from the Enter handler without pulling in the parse tree.
+pub fn list_skeleton(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    // Bullet list (`-` / `*` / `+`).
+    if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
+        let rest = rest.strip_prefix(' ')?;
+        let bullet = t.get(..1).unwrap_or("-");
+        return Some(match super::md::task_marker_prefix(rest) {
+            // Task line: always emit an *unchecked* box for the new item.
+            Some(_) => format!("{bullet} [ ] "),
+            None => format!("{bullet} "),
+        });
+    }
+    // Ordered list (`N.`).
+    if let Some(pos) = t.find(". ") {
+        let num = &t[..pos];
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = num.parse::<u64>() {
+                return Some(format!("{}. ", n + 1));
+            }
+        }
+    }
+    None
+}
+
+/// The quote-level skeleton to continue a **new** quote line inside the same
+/// parent as `line`: the full run of leading `>` characters (≥ 1) of `line`.
+/// `None` for a non-quote line.
+pub fn quote_skeleton(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let n = bytes.iter().take_while(|&&b| b == b'>').count();
+    (n > 0).then(|| ">".repeat(n))
+}
+
+/// The **continuation line** to insert when Enter is pressed on the open line
+/// `kind` in Formatted view. Returns `None` when the block kind has no
+/// continuation prefix (a plain paragraph, a heading, a code line, or a
+/// non-list `BlockKind::Paragraph` fallback for thematic breaks / raw HTML):
+/// the caller then just moves to the next line (or closes the editor at the
+/// end) per the standard C2 line-navigation rule.
+pub fn continuation_line(kind: &BlockKind, line: &str) -> Option<String> {
+    match kind {
+        BlockKind::List { .. } | BlockKind::ListItem => list_skeleton(line),
+        BlockKind::QuoteLine => quote_skeleton(line),
+        BlockKind::TableRow => Some(String::new()),
+        BlockKind::Heading(_) | BlockKind::Paragraph | BlockKind::Code { .. } => None,
+    }
+}
+
 /// Replace `edit.body_range` in `body` with [`serialize_block`] of `edit`.
 ///
 /// The span that [`super::md::Block::range`] produces includes the block's own
@@ -1513,5 +1571,119 @@ mod tests {
             "old text should be gone: {:?}",
             out
         );
+    }
+
+    // --- BUG 3 (Enter-inserts-a-new-row) helpers ------------------------
+
+    #[test]
+    fn list_skeleton_bullet_plain() {
+        assert_eq!(list_skeleton("- item").as_deref(), Some("- "));
+        assert_eq!(list_skeleton("* item").as_deref(), Some("* "));
+        assert_eq!(list_skeleton("+ item").as_deref(), Some("+ "));
+        // Indented item: same skeleton (a continuation is a sibling, not a
+        // child — leading indent is dropped on the new line).
+        assert_eq!(list_skeleton("  - nested").as_deref(), Some("- "));
+    }
+
+    #[test]
+    fn list_skeleton_task_always_unchecked() {
+        // Existing state is irrelevant — a *new* item starts unchecked.
+        assert_eq!(list_skeleton("- [ ] done").as_deref(), Some("- [ ] "));
+        assert_eq!(list_skeleton("- [x] done").as_deref(), Some("- [ ] "));
+        assert_eq!(list_skeleton("- [X] done").as_deref(), Some("- [ ] "));
+        assert_eq!(
+            list_skeleton("- [i] in-progress").as_deref(),
+            Some("- [ ] ")
+        );
+    }
+
+    #[test]
+    fn list_skeleton_ordered_increments() {
+        assert_eq!(list_skeleton("1. first").as_deref(), Some("2. "));
+        assert_eq!(list_skeleton("2. second").as_deref(), Some("3. "));
+        assert_eq!(list_skeleton("10. tenth").as_deref(), Some("11. "));
+    }
+
+    #[test]
+    fn list_skeleton_non_list_returns_none() {
+        assert_eq!(list_skeleton("plain paragraph"), None);
+        assert_eq!(list_skeleton("# heading"), None);
+        assert_eq!(list_skeleton("> quoted"), None);
+    }
+
+    #[test]
+    fn quote_skeleton_preserves_depth() {
+        assert_eq!(quote_skeleton("> quoted").as_deref(), Some(">"));
+        assert_eq!(quote_skeleton(">> nested").as_deref(), Some(">>"));
+        assert_eq!(quote_skeleton(">>> deep").as_deref(), Some(">>>"));
+        assert_eq!(quote_skeleton(">").as_deref(), Some(">"));
+    }
+
+    #[test]
+    fn quote_skeleton_non_quote_returns_none() {
+        assert_eq!(quote_skeleton("plain"), None);
+    }
+
+    #[test]
+    fn continuation_line_dispatches_per_kind() {
+        assert_eq!(
+            continuation_line(
+                &BlockKind::List {
+                    ordered: false,
+                    start: 1,
+                    bullet_char: '-',
+                    tasks: vec![],
+                },
+                "- item"
+            )
+            .as_deref(),
+            Some("- ")
+        );
+        assert_eq!(
+            continuation_line(&BlockKind::ListItem, "- [x] done").as_deref(),
+            Some("- [ ] ")
+        );
+        assert_eq!(
+            continuation_line(&BlockKind::QuoteLine, "> q").as_deref(),
+            Some(">")
+        );
+        assert_eq!(
+            continuation_line(&BlockKind::TableRow, "col1").as_deref(),
+            Some("")
+        );
+        // Paragraphs / headings / code: no skeleton (callers walk / close).
+        assert_eq!(continuation_line(&BlockKind::Paragraph, "line"), None);
+        assert_eq!(continuation_line(&BlockKind::Heading(1), "# h"), None);
+        assert_eq!(
+            continuation_line(
+                &BlockKind::Code {
+                    lang: None,
+                    fenced: false
+                },
+                "x"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn splice_emits_two_lines_from_a_skeleton_commit() {
+        // The exact write the Enter path in `paint_container` does: a
+        // paragraph line whose original span *has* a trailing `\n` (a
+        // non-last line) becomes two well-formed source lines when the
+        // replacement carries `\n` + skeleton.
+        let body = "# Title\n\nline one\nline two\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let edit = edits
+            .iter()
+            .find(|e| e.plain_text == "line two")
+            .expect("line two");
+        let out = splice(body, &{
+            let mut e = edit.clone();
+            e.plain_text = "line two\n- ".to_string();
+            e
+        });
+        assert_eq!(out, "# Title\n\nline one\nline two\n- \n");
     }
 }

@@ -864,18 +864,17 @@ fn e2e_inspection() {
     }
     eprintln!("[e2e] WYSIWYG marker1 persisted");
 
-    // BUG 3 (Enter = new-block split) is already covered by four unit tests in
-    // `splice::tests` (`split_paragraph_bare_enter_identity_repoints`,
-    // `split_paragraph_unchanged_first_nonempty_rest_splits`,
-    // `split_paragraph_general_split`,
-    // `split_paragraph_empty_following_para_needs_no_duplicate`).  A GUI e2e
-    // for the Enter-split needs a reliable "type marker2 into the new block"
-    // step, which requires egui to hand keyboard focus to the repointed field
-    // after the `wysiwyg_split_gen` bump resets the `TextEdit` id. egui does
-    // not auto-focus a freshly-created TextEdit, so the GUI e2e would have to
-    // click the new block by its (new) bounds — fragile and brittle against
-    // layout shifts. The Raw editor below covers the "exact content on disk"
-    // path for a new block, which is the user-visible guarantee.
+    // BUG 3 (Enter = new-list-row / new-quote-row) is covered by the
+    // `splice::tests::list_skeleton_*`, `quote_skeleton_*`,
+    // `continuation_line_dispatches_per_kind`, and
+    // `splice_emits_two_lines_from_a_skeleton_commit` unit tests — see
+    // WYSIWYG-PROBLEMS.md §E. A GUI e2e for the Enter-insertion path needs a
+    // reliable "caret is in the new row" assertion, which requires egui to
+    // hand keyboard focus to the repointed field after the
+    // `wysiwyg_split_gen` bump resets the `TextEdit` id (it uses
+    // `request_focus` for that, but the verification here is against the
+    // *text* on disk, not focus). The Raw editor below covers the "exact
+    // content on disk" path for a new block as the user-visible guarantee.
 
     // --- BUG 2 (checklist WYSIWYG): seed a task-list via Raw, switch back to
     // WYSIWYG, click the list to enter edit mode, add a new item, save.
