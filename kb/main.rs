@@ -340,8 +340,24 @@ pub(crate) enum Cmd {
     },
 
     // ==================== multi-file namespace (M7) ====================
+    /// Register and manage roots: `kb roots` (list), `kb roots add <path>`,
+    /// `kb roots rm <path>` (alias `remove`). `kb add` and `kb drop-root`
+    /// remain as deprecated hidden aliases so old commands / tests keep
+    /// working.
+    Roots {
+        /// Emit JSON (applies to whichever subcommand runs: `list`, `add`,
+        /// or `rm`).
+        #[arg(long, global = true)]
+        json: bool,
+        /// List (default) / add / remove. Bare `kb roots` ≡ `kb roots list`.
+        #[command(subcommand)]
+        cmd: Option<RootsCmd>,
+    },
     /// Register a root and (re)index it. `--ext` adds extensions to the
     /// indexable set; `--include-hidden` also walks dot-directories.
+    ///
+    /// Deprecated alias of `kb roots add`.
+    #[command(hide = true)]
     Add {
         path: PathBuf,
         /// Extra extensions to index (repeatable). `.md` is always indexed.
@@ -354,15 +370,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// List registered roots (with their stored walk options).
-    Roots {
-        /// Emit a JSON array instead of the text listing.
-        #[arg(long)]
-        json: bool,
-    },
     /// Unregister a root (and its walk options). Pages still under another
     /// registered root survive; the rest are GC'd by the refresh that
     /// follows.
+    ///
+    /// Deprecated alias of `kb roots rm`.
+    #[command(hide = true)]
     DropRoot {
         path: PathBuf,
         /// Emit the result (root dropped + refresh summary) as JSON.
@@ -634,6 +647,33 @@ pub(crate) enum Cmd {
         /// Write the script to this file instead of stdout.
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
+    },
+}
+
+/// The `roots` subcommand: list (bare) / add / remove. `--json` lives on the
+/// parent (`Cmd::Roots`) so it parses at every level (`kb roots --json`,
+/// `kb roots add --json`); it is threaded into the handlers as `json`.
+#[derive(Subcommand)]
+pub(crate) enum RootsCmd {
+    /// List registered roots (with their stored walk options).
+    List,
+    /// Register a root and (re)index it. `--ext` adds extensions to the
+    /// indexable set; `--include-hidden` also walks dot-directories.
+    Add {
+        path: PathBuf,
+        /// Extra extensions to index (repeatable). `.md` is always indexed.
+        #[arg(long, value_name = "EXT")]
+        ext: Vec<String>,
+        /// Also walk dot-directories.
+        #[arg(long)]
+        include_hidden: bool,
+    },
+    /// Unregister a root (and its walk options). Pages still under another
+    /// registered root survive; the rest are GC'd by the refresh that
+    /// follows.
+    #[command(alias = "remove")]
+    Rm {
+        path: PathBuf,
     },
 }
 
@@ -925,8 +965,13 @@ pub(crate) fn run(cli: &Cli) -> i32 {
         // ---- multi-file namespace (M7) ----
         Cmd::Add { path, ext, include_hidden, json } =>
             cmd_add(cli.db.as_deref(), path, ext, *include_hidden, *json),
-        Cmd::Roots { json } => cmd_roots(cli.db.as_deref(), *json),
         Cmd::DropRoot { path, json } => cmd_drop_root(cli.db.as_deref(), path, *json),
+        Cmd::Roots { json, cmd } => match cmd {
+            None | Some(RootsCmd::List) => cmd_roots(cli.db.as_deref(), *json),
+            Some(RootsCmd::Add { path, ext, include_hidden }) =>
+                cmd_add(cli.db.as_deref(), path, ext, *include_hidden, *json),
+            Some(RootsCmd::Rm { path }) => cmd_drop_root(cli.db.as_deref(), path, *json),
+        },
         Cmd::Refresh { full, json } => cmd_refresh(cli.db.as_deref(), *full, *json),
         Cmd::FullRebuild { json } => cmd_refresh(cli.db.as_deref(), true, *json),
         Cmd::Search { terms, json, limit } =>

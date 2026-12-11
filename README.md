@@ -122,7 +122,8 @@ kb --help
 kb create "first-note" --type note
 
 # 3. Or register a whole tree of notes.
-kb add /path/to/notes/
+kb roots add /path/to/notes/             # also: kb roots (list), kb roots rm <path>
+#   (`kb add <path>` / `kb drop-root <path>` remain as deprecated aliases)
 
 # 4. Search (with filters).
 kb search "rust async"                     # plain
@@ -151,7 +152,7 @@ kb patch notes.md --patch-file diff.patch  # external diff -u applied
 # 7. Agent / automation surface.
 kb search "rust async" --json           # one clean JSON document
 kb cron --json                          # paste-ready cron line
-kb add /root --json
+kb roots add /root --json
 kb tag-alias --add "rust async" --canonical "async"
 
 # 8. TUI (user build only).
