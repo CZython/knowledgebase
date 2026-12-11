@@ -155,18 +155,21 @@ pub fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 }
                 ui.separator();
             }
-            // Toggle Formatted/Raw. G1 reads `app.state().view_mode`; the
-            // toggle flips it (the preview re-renders next frame).
-            let mode = app.state().view_mode;
-            let formatted_ok = ui
-                .selectable_label(mode == ViewMode::Formatted, "Formatted")
-                .clicked();
-            let raw_ok = ui.selectable_label(mode == ViewMode::Raw, "Raw").clicked();
-            if formatted_ok {
-                app.state_mut().view_mode = ViewMode::Formatted;
-            }
-            if raw_ok {
-                app.state_mut().view_mode = ViewMode::Raw;
+            // Toggle Formatted/Raw as a single button. The label shows
+            // which mode we'd switch TO (so the button reads "Formatted ⇄"
+            // while we're in Raw and "Raw ⇄" while we're in Formatted).
+            // Clicking it calls `toggle_view_mode` — the same path as
+            // Ctrl/Cmd+E — so the WYSIWYG state invalidation still runs.
+            let in_formatted = app.state().view_mode == ViewMode::Formatted;
+            if ui
+                .button(if in_formatted {
+                    "Raw ⇄"
+                } else {
+                    "Formatted ⇄"
+                })
+                .clicked()
+            {
+                app.toggle_view_mode();
             }
             ui.separator();
             if ui.button("search").clicked() {
