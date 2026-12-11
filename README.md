@@ -243,6 +243,8 @@ Prereq for the `verus` stage: a Verus install on `$PATH` and `z3` at
 │                        #   artifacts are git-ignored; the .sh scripts are tracked
 ├── tools/               # origin artifacts (e.g. `mdtool.py` — the Python
 │                        #   prototype `kb-core::section` was ported from)
+├── vendor/              # in-tree Tantivy fork (see FORKED_TANTIVY.md); not a
+│                        #   workspace member — consumed via [patch.crates-io]
 ├── gate.sh              # full verification (build, clippy, tests, verus, behavior)
 ├── verify.sh            # Verus + z3 stage (called by gate.sh)
 ├── HARDENED_BUILD.md    # why two packages + the lock on the hardened surface
