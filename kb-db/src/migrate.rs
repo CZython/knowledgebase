@@ -18,7 +18,11 @@
 use crate::sql::{Connection, OptionalExtension, Result};
 
 /// Current schema version (recorded in `meta.version` for future upgrades).
-pub const SCHEMA_VERSION: &str = "3";
+///
+/// v4: recreate the FTS indexes when they were built with a non-default
+/// tokenizer (a live DB carried `WITH (tokenizer = 'ngram')` from an early
+/// experiment; see [`recreate_stale_fts_indexes`]).
+pub const SCHEMA_VERSION: &str = "4";
 
 /// D2: the *single owner* of the `pages` gate-phrase column name. The SQL
 /// column literal used to be hand-typed in 4+ queries across `kb/main.rs` —
@@ -163,6 +167,48 @@ CREATE INDEX IF NOT EXISTS idx_pages_fts ON pages
   USING fts (title, description, body, frontmatter_text);
 CREATE INDEX IF NOT EXISTS idx_sections_fts ON sections
   USING fts (title, own_body);";
+
+/// The two FTS index names, in creation order. Used to detect a *stale*
+/// definition before [`FTS_INDEX_SQL`] would otherwise skip it: `CREATE
+/// INDEX IF NOT EXISTS` never rewrites an index that already exists, so a DB
+/// whose FTS index was built with an explicit tokenizer (an early build used
+/// `WITH (tokenizer = 'ngram')`) keeps that tokenizer forever — including
+/// across `kb refresh --full`, which only rewrites rows, not the index.
+const FTS_INDEX_NAMES: &[&str] = &["idx_pages_fts", "idx_sections_fts"];
+
+/// Is the stored definition of `name` a non-default (explicit-tokenizer)
+/// FTS index? Reads `sqlite_master.sql` — a pure catalog read. A missing
+/// index is not "stale": the `IF NOT EXISTS` create path handles it.
+fn fts_index_is_stale(conn: &Connection, name: &str) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+            crate::sql::params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(false);
+    };
+    // The schema wants the engine default tokenizer (SimpleTokenizer +
+    // LowerCaser). Any explicit `WITH (...)` clause means the index was built
+    // with a custom tokenizer and must be rebuilt.
+    Ok(sql.to_ascii_lowercase().contains(" with ("))
+}
+
+/// Drop and rebuild any FTS index whose stored definition is stale — an
+/// explicit `WITH (...)` tokenizer clause (see [`fts_index_is_stale`]). The
+/// rebuild re-indexes the rows already present in `pages` / `sections`, so no
+/// caller-side reindex is needed. No-op on a fresh or already-correct DB.
+fn recreate_stale_fts_indexes(conn: &Connection) -> Result<()> {
+    for name in FTS_INDEX_NAMES {
+        if fts_index_is_stale(conn, name)? {
+            conn.execute(format!("DROP INDEX IF EXISTS {name}"), ())?;
+        }
+    }
+    conn.execute_batch(FTS_INDEX_SQL)?;
+    Ok(())
+}
 
 /// The `pages`-column-backed *B-tree* indexes that must be created only
 /// **after** [`reconcile_pages_columns`] has guaranteed their columns exist.
@@ -332,7 +378,14 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
         }
     }
 
-    // (d) version marker not present or not at the current schema version.
+    // (d) an FTS index built with a non-default tokenizer (stale definition).
+    for name in FTS_INDEX_NAMES {
+        if fts_index_is_stale(conn, name)? {
+            return Ok(true);
+        }
+    }
+
+    // (e) version marker not present or not at the current schema version.
     let v: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'version'", (), |r| {
             r.get(0)
@@ -360,7 +413,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     reconcile_pages_columns(conn)?;
     conn.execute_batch(POST_RECONCILE_INDEXES_SQL)?;
-    conn.execute_batch(FTS_INDEX_SQL)?;
+    recreate_stale_fts_indexes(conn)?;
     conn.execute(
         "INSERT INTO meta(key, value) VALUES ('version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

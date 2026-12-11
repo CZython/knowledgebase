@@ -11,6 +11,13 @@ There is no server, no daemon, no external binary to keep in step — it is
 one self-contained binary (statically linked on Linux; native Mach-O /
 `.exe` on macOS / Windows) that reads Markdown and writes a Turso database file.
 
+> **Forked search dependencies.** Two search bugs this project relies on
+> (single-term prefix search and a `MustNot`-phrase panic) have no merged
+> upstream fix, so the workspace consumes a local fork of `tantivy` and
+> `tantivy-query-grammar` via `[patch.crates-io]`. See
+> [`FORKED_TANTIVY.md`](FORKED_TANTIVY.md) for the fixes and the upstream
+> issues.
+
 ---
 
 ## Two builds, same code
@@ -268,6 +275,7 @@ one-line summaries of each:
 | [`FEATURES-verify.md`](FEATURES-verify.md) | The `kb verify` page lint: checks a–e, exit codes, JSON shape, reuse map. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The dev loop (`./gate.sh`), feature-flag matrix, and shared-body gotchas. |
 | [`HARDENED_BUILD.md`](HARDENED_BUILD.md) | What `kb-hardened` strips (no ratatui, no crossterm, no unicode-width) and why. |
+| [`FORKED_TANTIVY.md`](FORKED_TANTIVY.md) | Why search uses a local fork of `tantivy` / `tantivy-query-grammar` (single-term prefix + `seek_danger` fixes) and the upstream issues/PRs behind them. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Semver history, including every fix batch in this session. |
 | [`gate.sh`](gate.sh) | Seven-stage gate: build, single-package build, clippy -D warnings, tests, Verus + z3, behavior, dep-tree. |
 | [`verify.sh`](verify.sh) | Verus + z3 spec pass over `kb-core/spec`. |
