@@ -140,6 +140,64 @@ fn drop_root_deregisters() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `roots` subcommand surface: `roots add` / `roots rm` / `roots remove`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn roots_add_registers_and_indexes() {
+    let s = Setup::new("roots_add");
+    write_page(&s, "a.md", "type: note\ntitle: A\n", "hi\n");
+    let root = s.root.to_string_lossy().into_owned();
+    let (code, out, err) = run(&s, &["roots", "add", root.as_str()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains(&root), "root echoed: {out}");
+}
+
+#[test]
+fn roots_rm_deregisters() {
+    let s = Setup::new("roots_rm");
+    write_page(&s, "a.md", "type: note\ntitle: A\n", "hi\n");
+    run(&s, &["roots", "add", s.root.to_str().unwrap()]);
+    let root = s.root.to_string_lossy().into_owned();
+    let (code, out, err) = run(&s, &["roots", "rm", root.as_str()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("dropped"), "drop note: {out}");
+}
+
+#[test]
+fn roots_remove_is_an_alias_of_rm() {
+    let s = Setup::new("roots_remove");
+    write_page(&s, "a.md", "type: note\ntitle: A\n", "hi\n");
+    run(&s, &["roots", "add", s.root.to_str().unwrap()]);
+    let root = s.root.to_string_lossy().into_owned();
+    let (code, out, err) = run(&s, &["roots", "remove", root.as_str()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("dropped"), "drop note: {out}");
+}
+
+#[test]
+fn roots_json_surfaces() {
+    let s = Setup::new("roots_json");
+    write_page(&s, "a.md", "type: note\ntitle: A\n", "hi\n");
+    let root = s.root.to_string_lossy().into_owned();
+
+    // add --json
+    let (code, out, err) = run(&s, &["roots", "add", root.as_str(), "--json"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"registered\""), "json: {out}");
+
+    // roots --json (bare list)
+    let (code, out, err) = run(&s, &["roots", "--json"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains(&root), "json list: {out}");
+
+    // rm --json
+    let (code, out, err) = run(&s, &["roots", "rm", root.as_str(), "--json"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"dropped\""), "json: {out}");
+}
+
 /// Q3: a root whose folder has since been *deleted* from disk. `canonicalize`
 /// of the argument then fails, so `drop-root` must fall back to matching the
 /// literal (registered) path and still deregister it — otherwise a removed dir
