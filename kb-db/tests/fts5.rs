@@ -400,3 +400,108 @@ fn canonical_fts_render_means_what_the_grammar_intends() {
     // is the guarantee — pre-fix this render was `watch**` and errored.
     let _rows = run(&q);
 }
+
+/// Regression: a single-term prefix must actually act as a prefix. Before the
+/// `tantivy-query-grammar` / `query_parser` fork, the grammar swallowed the
+/// trailing `*` on an undelimited term and the engine dropped a one-term
+/// prefix, so every prefix returned 0 and `*-suffixed` queries were
+/// indistinguishable from exact ones. Adding a character must never widen the
+/// result set (monotonicity — the interactive-search invariant).
+#[test]
+fn single_term_prefix_is_a_real_prefix_and_monotonic() {
+    let db = Db::open_in_memory_test().unwrap();
+    schema(&db.conn).unwrap();
+    seed_grammar(&db.conn).unwrap();
+    let conn = &db.conn;
+    let count = |q: &str| -> usize {
+        conn.prepare(
+            "SELECT id FROM pages
+              WHERE fts_match(title, description, body, frontmatter_text, ?1)",
+        )
+        .unwrap()
+        .query_map(vec![q.to_string()], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<SqlResult<Vec<_>>>()
+        .unwrap()
+        .len()
+    };
+
+    // `gram:D/E/F` all contain "attention"; a shorter prefix must not match
+    // *fewer* rows than a longer one.
+    let mut prev = usize::MAX;
+    for p in [
+        "a", "at", "att", "atte", "atten", "attent", "attenti", "attentio", "attention",
+    ] {
+        let n = count(&format!("{p}*"));
+        assert!(
+            n <= prev,
+            "non-monotonic prefix: {p}* -> {n} rows, longer-than-previous prefix had {prev}"
+        );
+        prev = n;
+    }
+    // Pre-fix `att*` was 0 (the `*` was swallowed). It now hits the 3 rows
+    // whose body contains "attention".
+    assert_eq!(count("att*"), 3, "single-term prefix `att*` must match");
+    assert_eq!(count("attention*"), 3);
+    // A prefix that is not a token start matches nothing.
+    assert_eq!(count("ttention*"), 0);
+}
+
+/// Regression: a phrase/term under `MustNot` must not panic. `Exclude` asks
+/// `PhraseScorer::seek_danger` to seek backwards (`target < doc`), which used
+/// to trip a `debug_assert!`. The fork turns that into a normal
+/// `SeekLowerBound(doc)`.
+#[test]
+fn not_phrase_does_not_panic() {
+    let db = Db::open_in_memory_test().unwrap();
+    schema(&db.conn).unwrap();
+    seed_grammar(&db.conn).unwrap();
+    // `attention* NOT gpt*` → only E (D and F both carry `gpt`).
+    let ids = matched_ids(&db.conn, "attention* NOT gpt*").unwrap();
+    assert_eq!(ids, vec!["gram:E"]);
+}
+
+/// Regression: a DB whose FTS index was built with an explicit tokenizer (an
+/// early build used `WITH (tokenizer = 'ngram')`) must be rebuilt by
+/// `migrate`. `CREATE INDEX IF NOT EXISTS` alone never rewrites it — not even
+/// `refresh --full`, which only touches rows — so an ngram index would keep
+/// making single-term prefixes match nothing forever.
+#[test]
+fn migrate_rebuilds_stale_tokenizer_fts_index() {
+    use kb_db::migrate::{migrate, SCHEMA_VERSION};
+
+    let conn = kb_db::sql::Connection::open_in_memory().unwrap();
+    migrate(&conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_pages_fts;
+         DROP INDEX idx_sections_fts;
+         CREATE INDEX idx_pages_fts ON pages
+           USING fts (title, description, body, frontmatter_text)
+           WITH (tokenizer = 'ngram');
+         CREATE INDEX idx_sections_fts ON sections
+           USING fts (title, own_body)
+           WITH (tokenizer = 'ngram');",
+    )
+    .unwrap();
+
+    migrate(&conn).unwrap();
+
+    for name in ["idx_pages_fts", "idx_sections_fts"] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+                kb_db::sql::params![name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !sql.to_ascii_lowercase().contains("with ("),
+            "stale tokenizer survived on {name}: {sql}"
+        );
+        assert!(sql.to_ascii_uppercase().contains("USING FTS"), "{sql}");
+    }
+    let v: String = conn
+        .query_row("SELECT value FROM meta WHERE key='version'", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+}

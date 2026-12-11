@@ -146,3 +146,16 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # Markdown parsing for the read-only formatted renderer (G1 §6.8 / §7) and the
 # local outline panel. Only our own IR is used; the HTML renderer is unused.
 pulldown-cmark = "0.13"
+
+# --- Local Tantivy fork (kb-vendor, branch `kb-fixes`) ---
+# Turso's FTS is Tantivy-backed, and two upstream bugs break interactive search:
+#   1. Prefix: `word()` swallows a trailing `*`, so the project's rendered
+#      `foo*` became the exact token `foo` (and single-term prefixes were
+#      rejected by the parser). Fixed in tantivy-query-grammar + query_parser.
+#   2. NOT: a phrase under `MustNot`/`Exclude` trips a debug assertion in
+#      `PhraseScorer::seek_danger`, panicking on `kb search … -term`. Fixed.
+# Both crates are patched so the workspace consumes the local fork. See
+# kb-vendor/ for the branch and commits.
+[patch.crates-io]
+tantivy = { path = "../kb-vendor/tantivy" }
+tantivy-query-grammar = { path = "../kb-vendor/tantivy-query-grammar" }
