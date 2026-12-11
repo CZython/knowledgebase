@@ -20,7 +20,7 @@ pub mod search;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::state::{LaunchRoute, PageRow, SearchHit};
 
@@ -363,6 +363,29 @@ pub enum SaveStatus {
     Conflict,
 }
 
+/// Thread-safe event sender + repaint poke. The worker uses `post()`
+/// instead of `Sender::send()` everywhere an `Evt` is emitted: every event
+/// also wakes the winit event loop, so the UI paints the new data exactly
+/// once. Without the poke, an event-driven loop would never wake to drain
+/// the mpsc (the UI must be idle → `recv()` empty → no repaint requested →
+/// sleep).
+pub struct PostEvt {
+    tx: Sender<Evt>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl PostEvt {
+    /// Queue `evt` and request one repaint on the UI thread. The repaint is
+    /// de-duplicated by egui (multiple pokes in one frame = one frame).
+    pub fn emit(&self, evt: Evt) {
+        if std::env::var_os("KB_GUI_TRACE_REPAINT").is_some() {
+            eprintln!("[kb-gui emit] {}", std::mem::discriminant(&evt));
+        }
+        let _ = self.tx.send(evt);
+        (self.repaint)();
+    }
+}
+
 /// UI-side handle to a running worker. `recv` drains pending events without
 /// blocking (the UI polls once per frame); `send` queues a command.
 #[derive(Debug)]
@@ -411,9 +434,18 @@ impl WorkerHandle {
 /// receives a command, so this is cheap enough to call right after frame 1 —
 /// but never on the first-frame path (PLAN-GUI §3.4: "never call Db::open,
 /// migrations, load_corpus … before frame 1").
-pub fn spawn_worker() -> WorkerHandle {
+///
+/// `repaint` is the UI-thread repaint poke (e.g. `move || ctx.request_repaint()`).
+/// Every event the worker posts also wakes the event loop through it, so the
+/// UI paints exactly once per batch of data (instead of the old unconditional
+/// repaint-per-frame loop that burned a full core while idle).
+pub fn spawn_worker(repaint: Arc<dyn Fn() + Send + Sync>) -> WorkerHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (evt_tx, evt_rx) = mpsc::channel::<Evt>();
+    let post = PostEvt {
+        tx: evt_tx,
+        repaint,
+    };
 
     let thread = std::thread::Builder::new()
         .name("kb-gui-db".into())
@@ -433,7 +465,7 @@ pub fn spawn_worker() -> WorkerHandle {
                             match DbGuard::open(&db_path) {
                                 Ok(g) => db = Some(g),
                                 Err(msg) => {
-                                    let _ = evt_tx.send(Evt::Fatal(msg));
+                                    post.emit(Evt::Fatal(msg));
                                     break;
                                 }
                             }
@@ -446,36 +478,36 @@ pub fn spawn_worker() -> WorkerHandle {
                             eprintln!("[kb-gui] LoadCorpus launch={launch:?}");
                         }
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
-                        match load_corpus_evt(&evt_tx, conn) {
+                        match load_corpus_evt(&post, conn) {
                             Ok(()) => {}
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Fatal(msg));
+                                post.emit(Evt::Fatal(msg));
                                 break;
                             }
                         }
                     }
                     Cmd::Refresh => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match kb_db::refresh::refresh(&conn.db) {
                             Ok(_) => {
                                 // Re-load after a refresh so the UI reflects
                                 // the new index state.
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg.to_string()));
+                                post.emit(Evt::Warn(msg.to_string()));
                             }
                         }
                     }
                     Cmd::AddRoot(path) => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         let path_str = path.to_string_lossy().into_owned();
@@ -484,37 +516,37 @@ pub fn spawn_worker() -> WorkerHandle {
                         match conn.db.add_root(&path_str, None, true) {
                             Ok(_) => match kb_db::refresh::refresh(&conn.db) {
                                 Ok(_) => {
-                                    let _ = load_corpus_evt(&evt_tx, conn);
+                                    let _ = load_corpus_evt(&post, conn);
                                 }
                                 Err(msg) => {
-                                    let _ = evt_tx.send(Evt::Warn(msg.to_string()));
+                                    post.emit(Evt::Warn(msg.to_string()));
                                 }
                             },
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(format!("add root: {msg}")));
+                                post.emit(Evt::Warn(format!("add root: {msg}")));
                             }
                         }
                     }
                     Cmd::FullRebuild => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match kb_db::refresh::full_rebuild(&conn.db) {
                             Ok(summary) => {
                                 let mut s: RebuildSummary = summary.into();
                                 s.full = true;
-                                let _ = evt_tx.send(Evt::RebuildDone(s));
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                post.emit(Evt::RebuildDone(s));
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg.to_string()));
+                                post.emit(Evt::Warn(msg.to_string()));
                             }
                         }
                     }
                     Cmd::DropRoot(path) => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         let path_str = path.to_string_lossy().into_owned();
@@ -531,7 +563,7 @@ pub fn spawn_worker() -> WorkerHandle {
                             Err(_) => match admin::literal_root_match(&conn.db, &path_str) {
                                 Some(found) => found,
                                 None => {
-                                    let _ = evt_tx.send(Evt::Warn(format!(
+                                    post.emit(Evt::Warn(format!(
                                         "{path_str}: no registered root matches it (and the
                                          directory is no longer on disk)"
                                     )));
@@ -552,31 +584,31 @@ pub fn spawn_worker() -> WorkerHandle {
                                     },
                                     Into::into,
                                 );
-                                let _ = evt_tx.send(Evt::RootDropped { removed, summary });
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                post.emit(Evt::RootDropped { removed, summary });
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(format!("drop root: {msg}")));
+                                post.emit(Evt::Warn(format!("drop root: {msg}")));
                             }
                         }
                     }
                     Cmd::ListRoots => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match admin::list_roots_full(&conn.db) {
                             Ok(rows) => {
-                                let _ = evt_tx.send(Evt::Roots(rows));
+                                post.emit(Evt::Roots(rows));
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
                     Cmd::AddAlias { alias, canonical } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         // Validation (PLAN-GUI §6.12 "Tag aliases" rule:
@@ -585,90 +617,90 @@ pub fn spawn_worker() -> WorkerHandle {
                         // so a UI typo can't silently round-trip through
                         // the worker as a no-op "add".
                         if alias.trim().is_empty() || canonical.trim().is_empty() {
-                            let _ = evt_tx.send(Evt::Warn(
+                            post.emit(Evt::Warn(
                                 "tag alias: alias and canonical must both be non-empty".into(),
                             ));
                             continue;
                         }
                         if alias == canonical {
-                            let _ = evt_tx.send(Evt::Warn(format!(
+                            post.emit(Evt::Warn(format!(
                                 "tag alias: alias equals canonical ({alias}) — no-op"
                             )));
                             continue;
                         }
                         match admin::upsert_alias(&conn.db, &alias, &canonical) {
                             Ok(()) => {
-                                let _ = evt_tx.send(Evt::AliasChanged {
+                                post.emit(Evt::AliasChanged {
                                     alias: alias.clone(),
                                     canonical: Some(canonical),
                                     added: true,
                                 });
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
                     Cmd::RemoveAlias { alias } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match admin::remove_alias(&conn.db, &alias) {
                             Ok(n) if n > 0 => {
-                                let _ = evt_tx.send(Evt::AliasChanged {
+                                post.emit(Evt::AliasChanged {
                                     alias: alias.clone(),
                                     canonical: None,
                                     added: false,
                                 });
                             }
                             Ok(_) => {
-                                let _ = evt_tx.send(Evt::Warn(format!(
+                                post.emit(Evt::Warn(format!(
                                     "tag alias: no alias {alias:?} found — nothing removed"
                                 )));
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
                     Cmd::ListAliases => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match admin::list_aliases(&conn.db) {
                             Ok(rows) => {
-                                let _ = evt_tx.send(Evt::Aliases(rows));
+                                post.emit(Evt::Aliases(rows));
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
                     Cmd::Stats => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match admin::stats_snapshot(&conn.db, conn.db.path()) {
                             Ok(snap) => {
-                                let _ = evt_tx.send(Evt::Stats(snap));
+                                post.emit(Evt::Stats(snap));
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
                     Cmd::Search { query, scope } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         let limit = 20; // CLI default
                         match search::search_pages(&conn.db, &query, scope.as_deref(), limit) {
                             Ok((rows, missing_tag)) => {
-                                let _ = evt_tx.send(Evt::SearchResults {
+                                post.emit(Evt::SearchResults {
                                     query,
                                     scope,
                                     rows,
@@ -676,7 +708,7 @@ pub fn spawn_worker() -> WorkerHandle {
                                 });
                             }
                             Err(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
@@ -686,14 +718,14 @@ pub fn spawn_worker() -> WorkerHandle {
                         match std::fs::read(&abs_path) {
                             Ok(bytes) => {
                                 let body = String::from_utf8_lossy(&bytes).into_owned();
-                                let _ = evt_tx.send(Evt::Page {
+                                post.emit(Evt::Page {
                                     abs_path,
                                     body,
                                     baseline: bytes,
                                 });
                             }
                             Err(e) => {
-                                let _ = evt_tx.send(Evt::Warn(format!("open {abs_path}: {e}")));
+                                post.emit(Evt::Warn(format!("open {abs_path}: {e}")));
                             }
                         }
                     }
@@ -704,21 +736,21 @@ pub fn spawn_worker() -> WorkerHandle {
                         force,
                     } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match save_page(conn, &abs_path, &expected_disk, &new_bytes, force) {
                             PageWrite::Saved => {
-                                let _ = evt_tx.send(Evt::Saved { abs_path });
+                                post.emit(Evt::Saved { abs_path });
                                 // Re-load the corpus so the list/outline reflect
                                 // the new update time + any title/gate changes.
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             PageWrite::Conflict => {
-                                let _ = evt_tx.send(Evt::Conflict { abs_path });
+                                post.emit(Evt::Conflict { abs_path });
                             }
                             PageWrite::Failed(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
@@ -732,7 +764,7 @@ pub fn spawn_worker() -> WorkerHandle {
                         language,
                     } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match create_page(
@@ -746,14 +778,14 @@ pub fn spawn_worker() -> WorkerHandle {
                             language.as_deref(),
                         ) {
                             Created::Done { abs_path, id } => {
-                                let _ = evt_tx.send(Evt::Created { abs_path, id });
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                post.emit(Evt::Created { abs_path, id });
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             Created::Skipped(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                             Created::Failed(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
@@ -763,21 +795,21 @@ pub fn spawn_worker() -> WorkerHandle {
                         ops,
                     } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match save_frontmatter(conn, &abs_path, &expected_disk, &ops) {
                             PageWrite::Saved => {
-                                let _ = evt_tx.send(Evt::Saved { abs_path });
+                                post.emit(Evt::Saved { abs_path });
                                 // Re-load the corpus so the list/outline/rail
                                 // tags + gate facets reflect the new frontmatter.
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             PageWrite::Conflict => {
-                                let _ = evt_tx.send(Evt::Conflict { abs_path });
+                                post.emit(Evt::Conflict { abs_path });
                             }
                             PageWrite::Failed(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
@@ -790,7 +822,7 @@ pub fn spawn_worker() -> WorkerHandle {
                         gates,
                     } => {
                         let Some(conn) = db.as_ref() else {
-                            let _ = evt_tx.send(Evt::Fatal("db not open".into()));
+                            post.emit(Evt::Fatal("db not open".into()));
                             break;
                         };
                         match convert_page(
@@ -803,18 +835,18 @@ pub fn spawn_worker() -> WorkerHandle {
                             &gates,
                         ) {
                             Converted::Done { id } => {
-                                let _ = evt_tx.send(Evt::Converted { abs_path, id });
+                                post.emit(Evt::Converted { abs_path, id });
                                 // Reload the corpus so the list/outline/rail
                                 // reflect the newly-indexed page (the page is
                                 // now a `KbPage`). The `OpenPage` re-fold in
                                 // the UI re-classifies and drops the banner.
-                                let _ = load_corpus_evt(&evt_tx, conn);
+                                let _ = load_corpus_evt(&post, conn);
                             }
                             Converted::Conflict => {
-                                let _ = evt_tx.send(Evt::Conflict { abs_path });
+                                post.emit(Evt::Conflict { abs_path });
                             }
                             Converted::Failed(msg) => {
-                                let _ = evt_tx.send(Evt::Warn(msg));
+                                post.emit(Evt::Warn(msg));
                             }
                         }
                     }
@@ -865,21 +897,20 @@ impl DbGuard {
 /// `LoadCorpus`, `Refresh`, and `AddRoot`. Returns `Ok(())` on success;
 /// the caller maps `Err(String)` to the appropriate event (fatal for
 /// first-load, warn for refresh / add-root).
-fn load_corpus_evt(evt_tx: &Sender<Evt>, conn: &DbGuard) -> Result<(), String> {
+fn load_corpus_evt(post: &PostEvt, conn: &DbGuard) -> Result<(), String> {
     let pages = corpus::load_pages(&conn.db, None)?;
     let roots_known = corpus::has_roots(&conn.db);
     let (collections, gated_count, ungated_count) = corpus::collection_facets(&pages);
     let distinct_languages = corpus::distinct_languages(&conn.db);
-    evt_tx
-        .send(Evt::Corpus {
-            pages,
-            roots_known,
-            collections,
-            gated_count,
-            ungated_count,
-            distinct_languages,
-        })
-        .map_err(|e| format!("emit corpus: {e}"))
+    post.emit(Evt::Corpus {
+        pages,
+        roots_known,
+        collections,
+        gated_count,
+        ungated_count,
+        distinct_languages,
+    });
+    Ok(())
 }
 
 fn open_at(path: &Path) -> Result<kb_db::Db, String> {

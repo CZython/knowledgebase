@@ -71,6 +71,12 @@ pub struct App {
     /// bytes; recycles on every idle frame so steady-state paint is ~1–2 ms
     /// instead of ~105 ms. See [`crate::ui::block_edit::WysiwygResolution`].
     wysiwyg_cache: Option<crate::ui::block_edit::WysiwygResolution>,
+    /// Set by the worker (`fold_event`) or by any UI mutation that should
+    /// trigger a repaint; cleared at the end of each `ui()` call. Used to
+    /// gate `ctx.request_repaint()` so steady-state idle frames don't
+    /// chain redraws (previously: every frame demanded a repaint → 100 %
+    /// CPU at ~1.6 ms/frame × 120 fps).
+    dirty: bool,
 }
 
 impl App {
@@ -93,6 +99,7 @@ impl App {
             home_search_pending: false,
             home_enter_open: false,
             wysiwyg_cache: None,
+            dirty: true, // first frame always renders
         }
     }
 
@@ -1235,7 +1242,14 @@ impl eframe::App for App {
         //    `update` after laying out the empty shell" rule (PLAN-GUI
         //    §3.2 / §3.4).
         if self.worker.is_none() {
-            let handle = data::spawn_worker();
+            // The worker pokes this repaint to wake the event loop once it
+            // posts data (egui dedupes, so a burst = one frame). `Context`
+            // is `Send + Sync` (Arc<RwLock<..>>), so the clone moves into
+            // the worker thread.
+            let repaint_ctx = ctx.clone();
+            let handle = data::spawn_worker(std::sync::Arc::new(move || {
+                repaint_ctx.request_repaint();
+            }));
             handle.send(data::Cmd::LoadCorpus {
                 launch: self.state.launch.clone(),
                 db: self.db_hint.clone(),
@@ -1250,10 +1264,17 @@ impl eframe::App for App {
             }
         }
 
-        // 5) Ask egui to repaint as soon as anything could have changed
-        //    (worker events, input, …). G0's steady state is one paint per
-        //    event loop tick; cheap because the shell is light.
-        ctx.request_repaint();
+        // 5) Ask egui to repaint *only when something changed*. Previously
+        //    this was unconditional → the app scheduled a fresh frame at the
+        //    end of every frame, burning ~100% CPU while idle (~1.6 ms/frame
+        //    × ~120 fps). Now: the worker pokes the event loop directly when
+        //    it posts data (see `data::spawn_worker`), and `fold_event`
+        //    clears the dirty flag. Idle frames no longer demand a repaint,
+        //    so winit parks the event loop until the next input or wake.
+        if self.dirty {
+            ctx.request_repaint();
+            self.dirty = false;
+        }
 
         // 6) `--max-frames N`: quit after N painted frames (the headless
         //    smoke test drives a deterministic first-frame run + exit).
@@ -1355,6 +1376,12 @@ impl App {
     /// Merge one worker event into the render state. Pure state mutation —
     /// no I/O here, so the UI thread stays in control of its invariants.
     fn fold_event(&mut self, evt: data::Evt) {
+        // Worker posted new data → the state just changed. Mark the frame
+        // dirty so `ui()` requests the repaint that shows it (belt-and-
+        // suspenders with the worker's own poke: the poke wakes us, this
+        // guarantees the folded data is painted even if the poke's frame
+        // was coalesced).
+        self.dirty = true;
         match evt {
             data::Evt::Corpus {
                 pages,
