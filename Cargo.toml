@@ -13,6 +13,10 @@
 # visible in the crate graph. See PLAN.md §9/§10 and HARDENED_BUILD.md.
 resolver = "2"
 members = ["kb-core", "kb-db", "kb-user", "kb-hardened", "kb-gui"]
+# `vendor/` holds the in-tree Tantivy fork (see FORKED_TANTIVY.md). The crates
+# are consumed only through `[patch.crates-io]` below, so keep them out of the
+# workspace (otherwise their own tests/examples would join the default build).
+exclude = ["vendor"]
 # `kb-gui` is excluded from the default build: `cargo build` / CI of the CLI
 # stays unchanged (PLAN-GUI §3.1). Build it explicitly: `cargo build -p kb-gui`.
 default-members = ["kb-core", "kb-db", "kb-user", "kb-hardened"]
@@ -147,15 +151,15 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # local outline panel. Only our own IR is used; the HTML renderer is unused.
 pulldown-cmark = "0.13"
 
-# --- Local Tantivy fork (kb-vendor, branch `kb-fixes`) ---
+# --- In-tree Tantivy fork (vendor/, branch `kb-fixes`) ---
 # Turso's FTS is Tantivy-backed, and two upstream bugs break interactive search:
 #   1. Prefix: `word()` swallows a trailing `*`, so the project's rendered
 #      `foo*` became the exact token `foo` (and single-term prefixes were
 #      rejected by the parser). Fixed in tantivy-query-grammar + query_parser.
 #   2. NOT: a phrase under `MustNot`/`Exclude` trips a debug assertion in
 #      `PhraseScorer::seek_danger`, panicking on `kb search … -term`. Fixed.
-# Both crates are patched so the workspace consumes the local fork. See
-# kb-vendor/ for the branch and commits.
+# Both crates are vendored under `vendor/` so a fresh clone builds without an
+# external checkout. See FORKED_TANTIVY.md for the fixes and upstream issues.
 [patch.crates-io]
-tantivy = { path = "../kb-vendor/tantivy" }
-tantivy-query-grammar = { path = "../kb-vendor/tantivy-query-grammar" }
+tantivy = { path = "vendor/tantivy" }
+tantivy-query-grammar = { path = "vendor/tantivy-query-grammar" }

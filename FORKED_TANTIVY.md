@@ -24,26 +24,32 @@ lands upstream, this project carries the fixes itself.
 
 ## The fork
 
-The patched sources live in a **sibling checkout** of the two crates
-(not vendored into this repository), on branch `kb-fixes`:
+The patched sources are **vendored in this repository** under `vendor/`
+(branch `kb-fixes` of the fork), so a plain `git clone` + `cargo build`
+needs no external checkout:
 
 ```
-../kb-vendor/
+vendor/
 ├── tantivy/                    # 0.26.2
 └── tantivy-query-grammar/      # 0.26.0
 ```
 
-and are wired in the root `Cargo.toml`:
+They are wired in the root `Cargo.toml`, and kept out of the workspace
+membership (`exclude = ["vendor"]`) so only the patched code is consumed,
+not the fork's own examples/tests:
 
 ```toml
+[workspace]
+exclude = ["vendor"]
+
 [patch.crates-io]
-tantivy = { path = "../kb-vendor/tantivy" }
-tantivy-query-grammar = { path = "../kb-vendor/tantivy-query-grammar" }
+tantivy = { path = "vendor/tantivy" }
+tantivy-query-grammar = { path = "vendor/tantivy-query-grammar" }
 ```
 
-A clone of this repository will not build the fork unless `../kb-vendor`
-exists; to build without it, remove the `[patch.crates-io]` block and
-accept the two upstream bugs above.
+Both vendored crates are MIT-licensed (their `LICENSE` files are kept
+alongside the source). To build without the fork, remove the
+`[patch.crates-io]` block and accept the two upstream bugs above.
 
 ## What the fork changes
 
@@ -67,7 +73,7 @@ accept the two upstream bugs above.
 
 ## Verification
 
-- `cd ../kb-vendor/tantivy-query-grammar && cargo test` — 53 passing.
+- `cd vendor/tantivy-query-grammar && cargo test` — 53 passing.
 - `kb-db` tests cover single-term prefix monotonicity and the `-term`
   no-panic path; run `cargo test -p kb-db`.
 
