@@ -11,13 +11,17 @@
 use eframe::egui;
 
 use crate::app::App;
-use crate::state::CollectionKey;
+use crate::state::{CollectionKey, LeftPaneKind};
 
 /// Click → selection. The rail selection *is* the list scope (PLAN-GUI
 /// §2.1 rule 3); the search scope is re-derived from it in the search
-/// overlay. We only mutate the single-valued `state.collection`.
+/// overlay. We mutate `state.collection` and also flip the left pane to the
+/// Notes list — picking a collection should immediately show the notes in
+/// it (one fewer click), and the Notes tab bar in `ui::left_pane` is the
+/// canonical way back to the Collections rail.
 fn select(app: &mut App, key: CollectionKey) {
     app.state_mut().collection = key;
+    app.state_mut().active_left_pane = LeftPaneKind::List;
 }
 
 /// `true` if `current` equals `candidate` (the selection is single-valued).
