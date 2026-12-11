@@ -430,7 +430,15 @@ fn single_term_prefix_is_a_real_prefix_and_monotonic() {
     // *fewer* rows than a longer one.
     let mut prev = usize::MAX;
     for p in [
-        "a", "at", "att", "atte", "atten", "attent", "attenti", "attentio", "attention",
+        "a",
+        "at",
+        "att",
+        "atte",
+        "atten",
+        "attent",
+        "attenti",
+        "attentio",
+        "attention",
     ] {
         let n = count(&format!("{p}*"));
         assert!(
@@ -501,7 +509,9 @@ fn migrate_rebuilds_stale_tokenizer_fts_index() {
         assert!(sql.to_ascii_uppercase().contains("USING FTS"), "{sql}");
     }
     let v: String = conn
-        .query_row("SELECT value FROM meta WHERE key='version'", (), |r| r.get(0))
+        .query_row("SELECT value FROM meta WHERE key='version'", (), |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(v, SCHEMA_VERSION);
 }
