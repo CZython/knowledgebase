@@ -573,6 +573,25 @@ pub struct AppState {
     /// `false`) by the first edit-mode TextEdit that runs after it is set —
     /// typically the very next frame, once the navigation target has painted.
     pub wysiwyg_focus_grab: bool,
+    /// WYSIWYG (normal-editor caret): a one-shot **character index** to place
+    /// the active line's caret at, set by line navigation / split / join and
+    /// applied + cleared by the hot line's `TextEdit` on its next paint. A
+    /// character index (not a byte offset) matches egui's cursor model.
+    pub wysiwyg_caret: Option<usize>,
+    /// WYSIWYG (sticky column): the caret *column* the user is navigating
+    /// vertically with, preserved across Up / Down even when an intermediate
+    /// line is shorter (the caret is clamped per line, but the remembered
+    /// column is not). Cleared by any horizontal move / edit / click.
+    pub wysiwyg_col: Option<usize>,
+    /// WYSIWYG (new-block insertion): the arena index of the block *after
+    /// which* a fresh block editor should appear. Set when the user presses
+    /// Enter at the end of an existing block; cleared once the typed text is
+    /// materialised as its own (blank-line-separated) block.
+    pub wysiwyg_insert_after: Option<usize>,
+    /// WYSIWYG: live text of the pending new-block editor (not yet committed
+    /// to the document). Materialised into the body when the user leaves the
+    /// editor (Escape or focus loss) with non-empty text.
+    pub wysiwyg_insert_text: String,
     /// The Settings modal (PLAN-GUI §6.12) is open. Toggled via the ☰
     /// menu, the `Manage collections` rail action, or `Cmd/Ctrl+,`.
     pub settings_open: bool,
@@ -652,6 +671,10 @@ impl AppState {
             wysiwyg_split_gen: 0,
             wysiwyg_selected: None,
             wysiwyg_focus_grab: false,
+            wysiwyg_caret: None,
+            wysiwyg_col: None,
+            wysiwyg_insert_after: None,
+            wysiwyg_insert_text: String::new(),
             settings_open: false,
             settings_tab: SettingsTab::default(),
             settings_roots: None,
