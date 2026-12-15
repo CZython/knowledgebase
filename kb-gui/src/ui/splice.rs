@@ -106,7 +106,12 @@ pub struct BlockEdit {
 /// (see `tight_list_span`).
 pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
     let mut out = Vec::new();
+    // Byte offset just past the last block we resolved. Used only to anchor a
+    // quote's first `>` line when its internal structure (list/code) yields no
+    // paragraph matches, so repeated/adjacent quotes resolve to the right one.
+    let mut scan_from = 0usize;
     for &idx in &doc.root {
+        let before = out.len();
         let block = &doc.blocks[idx];
         match block {
             Block::Heading { level, .. } => {
@@ -167,6 +172,15 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                         b.kind.clone(),
                         b.body_range.clone(),
                     ));
+                } else if let Some(span) = multiline_list_span(doc, body, items) {
+                    // Multi-line item list (each item's paragraph wraps over
+                    // continuation lines). Edit the whole list as raw lines.
+                    out.extend(line_edits_in_range(
+                        &lines_of(body),
+                        idx,
+                        BlockKind::ListItem,
+                        span,
+                    ));
                 } else {
                     let lines = lines_of(body);
                     let units = list_subunits(doc, body, idx, lines.clone(), items);
@@ -184,7 +198,31 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
             // a quote etc. are editable too.
             Block::Quote { children } => {
                 let lines = lines_of(body);
-                let units = quote_subunits(doc, idx, lines.clone(), children);
+                let start_line = lines
+                    .iter()
+                    .position(|(off, _)| *off >= scan_from)
+                    .unwrap_or(0);
+                let mut units = quote_subunits(doc, idx, lines.clone(), children, start_line);
+                if units.is_empty() {
+                    // A quote that contains only non-paragraph children (a
+                    // list or a code block) has no `Paragraph` to match.
+                    // Anchor it by its first `>`-prefixed line so the whole
+                    // quote still becomes one editable span.
+                    if let Some(li) = lines
+                        .iter()
+                        .enumerate()
+                        .skip(start_line)
+                        .find_map(|(li, (_, l))| l.trim_start().starts_with('>').then_some(li))
+                    {
+                        units.push(BlockEdit {
+                            kind: BlockKind::QuoteLine,
+                            plain_text: lines[li].1.to_string(),
+                            body_range: lines[li].0..end_of(&lines, li),
+                            root_idx: idx,
+                            sub_index: 1,
+                        });
+                    }
+                }
                 out.extend(container_line_edits(
                     &lines,
                     idx,
@@ -220,6 +258,9 @@ pub fn splicible_root_blocks(doc: &Doc, body: &str) -> Vec<BlockEdit> {
                 ));
             }
             Block::ListItem { .. } => {}
+        }
+        if let Some(end) = out[before..].iter().map(|e| e.body_range.end).max() {
+            scan_from = scan_from.max(end);
         }
     }
     out
@@ -281,13 +322,18 @@ fn container_line_edits(
         return Vec::new();
     }
     if extend {
+        let lazy_quote = matches!(kind, BlockKind::QuoteLine);
         while max + 1 < lines.len() {
             let l = lines[max + 1].1;
             let continuation = !l.trim().is_empty()
                 && (l.starts_with(' ')
                     || l.starts_with('\t')
                     || list_item_text_from_line(l).is_some()
-                    || l.trim_start().starts_with('>'));
+                    || l.trim_start().starts_with('>')
+                    // A blockquote paragraph may continue on a line without
+                    // its `>` marker (lazy continuation). Include such lines
+                    // unless they start a different block.
+                    || (lazy_quote && !starts_new_block(l)));
             if !continuation {
                 break;
             }
@@ -308,6 +354,32 @@ fn container_line_edits(
         });
     }
     out
+}
+
+/// `true` if a non-empty source line begins a new block, so it cannot be a
+/// lazy continuation of a blockquote paragraph.
+fn starts_new_block(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('#')
+        || t.starts_with("```")
+        || t.starts_with("~~~")
+        || t.starts_with('>')
+        || t.starts_with('|')
+        || t.starts_with('<')
+        || is_rule_line(t)
+        || list_item_text_from_line(line).is_some()
+}
+
+/// A thematic-break line (`---`, `***`, `_ _ _`, …): ≥3 of the same marker
+/// char and nothing else.
+fn is_rule_line(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(&first) = chars.first() else {
+        return false;
+    };
+    (first == '-' || first == '*' || first == '_')
+        && chars.len() >= 3
+        && chars.iter().all(|&c| c == first)
 }
 
 /// B2 sub-units for a *non*-tight `Block::List` at `list_idx`: one `ListItem`
@@ -379,7 +451,7 @@ fn item_text(doc: &Doc, item_idx: usize) -> Option<String> {
 /// so only the line index is returned (the previous `source_prefix` binding
 /// is no longer needed — the line's marker travels with it).
 fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<usize> {
-    let target = ws_strip(&super::md::plain_in(text));
+    let target = ws_strip(&super::md::plain_source(text));
     if target.is_empty() {
         return None;
     }
@@ -387,7 +459,7 @@ fn item_line_for(lines: &[(usize, &str)], text: &str) -> Option<usize> {
         let Some(item_body) = list_item_text_from_line(line) else {
             continue;
         };
-        let src = ws_strip(&super::md::plain_in(&item_body));
+        let src = ws_strip(&super::md::plain_source(&item_body));
         if src != target {
             continue;
         }
@@ -417,36 +489,43 @@ fn quote_subunits(
     quote_idx: usize,
     lines: Vec<(usize, &str)>,
     children: &[usize],
+    start_line: usize,
 ) -> Vec<BlockEdit> {
     let mut out = Vec::new();
     let mut sub = 1u32;
-    let mut next_line = 0usize;
-    for &c in children {
+    let mut next_line = start_line;
+    // Paragraphs may be nested behind inner blockquotes (`> > text`); collect
+    // them recursively so a nested quote is editable too.
+    let mut paragraphs = Vec::new();
+    collect_quote_paragraphs(doc, children, &mut paragraphs);
+    for c in paragraphs {
         let Block::Paragraph { inlines } = &doc.blocks[c] else {
-            // Non-paragraph children (nested list / code) are their own
-            // blocks; if splicable they get their own entries from the parent
-            // loop, and are not quote sub-units here.
             continue;
         };
-        let text_nodes: Vec<String> = inlines
-            .iter()
-            .filter_map(|i| match i {
-                crate::ui::md::Inline::Text(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        for text in text_nodes {
-            let target = ws_strip(&super::md::plain_in(&text));
+        // Split the paragraph's inlines into *visual source lines* on `Break`,
+        // flattening recursively through Emphasis/Strong/Link wrappers. A
+        // whole-line emphasis (e.g. `> *quote verse*` spanning soft breaks)
+        // nests its text inside a wrapper, so a top-level-only `Text` scan
+        // would find nothing and make the quote uneditable.
+        let text_lines = inline_lines(inlines);
+        for text in text_lines {
+            let target = quote_match_norm(&text);
             if target.is_empty() {
                 continue;
             }
             let mut found = None;
             for (li, (_, line)) in lines.iter().enumerate().skip(next_line) {
                 let t = line.trim_start();
-                let Some(rest) = t.strip_prefix('>').map(|r| r.trim_start()) else {
+                // Strip every leading quote marker so nested quotes
+                // (`> > deep`, `>>deep`) match their inner paragraph text.
+                if !t.starts_with('>') {
                     continue;
-                };
-                let src = ws_strip(&super::md::plain_in(rest));
+                }
+                let mut rest = t;
+                while let Some(r) = rest.strip_prefix('>') {
+                    rest = r.trim_start();
+                }
+                let src = quote_match_norm(rest);
                 if src == target {
                     found = Some((li, line));
                     break;
@@ -472,7 +551,145 @@ fn quote_subunits(
     out
 }
 
-/// B2: sub-units for a `Table` at `table_idx`: one `TableRow` edit per row
+/// Recursively collect the `Paragraph` children reachable through nested
+/// `Quote` containers (source order).
+fn collect_quote_paragraphs(doc: &Doc, children: &[usize], out: &mut Vec<usize>) {
+    for &c in children {
+        match doc.blocks.get(c) {
+            Some(Block::Paragraph { .. }) => out.push(c),
+            Some(Block::Quote { children }) => collect_quote_paragraphs(doc, children, out),
+            _ => {}
+        }
+    }
+}
+
+/// Normalize a source line / IR text for loose structural matching: drop
+/// inline emphasis/code markers, flatten Markdown, collapse whitespace.
+fn match_norm(s: &str) -> String {
+    let stripped: String = s
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '~' | '`'))
+        .collect();
+    ws_strip(&super::md::plain_source(&stripped))
+}
+
+/// The first visual source line of a list item's text (empty items → `None`).
+fn item_first_line(doc: &Doc, item_idx: usize) -> Option<String> {
+    let Block::ListItem {
+        inlines, children, ..
+    } = doc.blocks.get(item_idx)?
+    else {
+        return None;
+    };
+    let mut lines = if !inlines.is_empty() {
+        inline_lines(inlines)
+    } else {
+        children.iter().find_map(|&c| match &doc.blocks[c] {
+            Block::Paragraph { inlines } if !inlines.is_empty() => Some(inline_lines(inlines)),
+            _ => None,
+        })?
+    };
+    let first = if lines.is_empty() {
+        String::new()
+    } else {
+        lines.remove(0)
+    };
+    let first = first.trim();
+    (!first.is_empty()).then(|| first.to_string())
+}
+
+/// Resolve the source span of a list whose items wrap over multiple lines
+/// (so `tight_list_span_for` cannot match them line-for-line). Locates each
+/// item's first line in order by its leading visible text, then extends the
+/// last item over its indented / nested-item continuation lines.
+fn multiline_list_span(doc: &Doc, body: &str, items: &[usize]) -> Option<Range<usize>> {
+    if items.is_empty() {
+        return None;
+    }
+    let lines = lines_of(body);
+    let firsts: Vec<String> = items
+        .iter()
+        .map(|&i| item_first_line(doc, i))
+        .collect::<Option<Vec<_>>>()?;
+    let mut starts: Vec<usize> = Vec::with_capacity(items.len());
+    let mut cursor = 0usize;
+    for first in &firsts {
+        let target = match_norm(first);
+        if target.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        for (li, (_, line)) in lines.iter().enumerate().skip(cursor) {
+            let Some(item_body) = list_item_text_from_line(line) else {
+                continue;
+            };
+            if match_norm(&item_body) == target {
+                found = Some(li);
+                break;
+            }
+        }
+        let li = found?;
+        starts.push(li);
+        cursor = li + 1;
+    }
+    // Extend the final item over its continuation lines (indented or a nested
+    // item marker), stopping at the first blank / new top-level block.
+    let mut last = *starts.last()?;
+    let mut j = last + 1;
+    while j < lines.len() {
+        let line = lines[j].1;
+        if line.trim().is_empty() {
+            break;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if indented || list_item_text_from_line(line).is_some() {
+            last = j;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    let start = lines[*starts.first()?].0;
+    Some(start..end_of(&lines, last))
+}
+
+/// Normalize a quote line's visible text for source-line matching. Drops
+/// inline emphasis/code markers first so a wrapper that spans the line break
+/// (`> *first line` … `> second line*`) still matches the unwrapped IR text.
+fn quote_match_norm(s: &str) -> String {
+    let stripped: String = s
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '~' | '`'))
+        .collect();
+    ws_strip(&super::md::plain_source(&stripped))
+}
+
+/// Flatten a paragraph's inline tree into visual source lines: a `Break`
+/// starts a new line; text/code/alt text appends to the current line;
+/// Emphasis/Strong/Strikethrough/Link wrappers are traversed transparently.
+fn inline_lines(inlines: &[super::md::Inline]) -> Vec<String> {
+    fn walk(inlines: &[super::md::Inline], lines: &mut Vec<String>) {
+        use super::md::Inline;
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        for i in inlines {
+            match i {
+                Inline::Break(_) => lines.push(String::new()),
+                Inline::Text(t) => lines.last_mut().unwrap().push_str(t),
+                Inline::Code(c) => lines.last_mut().unwrap().push_str(c),
+                Inline::Link { label, .. } => walk(label, lines),
+                Inline::Image { alt, .. } => lines.last_mut().unwrap().push_str(alt),
+                Inline::Strong(v) | Inline::Emphasis(v) | Inline::Strikethrough(v) => {
+                    walk(v, lines)
+                }
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    walk(inlines, &mut lines);
+    lines
+}
 /// (header first, then body rows, in source order). Each row's `plain_text`
 /// is the **whole source line verbatim** (pipes included), per the B2
 /// per-row editable decision — the user edits the line and the whole line is
@@ -528,23 +745,33 @@ fn table_row_line_for(
     let target_cells: Vec<String> = cells
         .iter()
         .map(|cells_in_cell| {
-            ws_strip(&super::md::plain_in(&crate::ui::md::flat_text(
+            ws_strip(&super::md::plain_source(&crate::ui::md::flat_text(
                 cells_in_cell,
             )))
         })
         .collect();
     for (li, (_, line)) in lines.iter().enumerate() {
         let t = line.trim();
-        if !t.starts_with('|') || !t.ends_with('|') || t.len() < 2 {
+        // GFM tables may omit the outer pipes (`a | b`), so accept any line
+        // that contains a cell delimiter; the header/row cell match filters
+        // out unrelated lines such as the delimiter row.
+        if !t.contains('|') {
             continue;
         }
         // Split on the *unescaped* `|` delimiters. Cells are whitespace-padded;
         // a `|` inside a cell requires escaping which this parser does not
-        // support in tables — so a simple split is correct.
-        let inner = &t[1..t.len() - 1];
+        // support in tables — so a simple split is correct. Strip an optional
+        // leading/trailing pipe so both `| a | b |` and `a | b` split evenly.
+        let mut inner = t;
+        if let Some(s) = inner.strip_prefix('|') {
+            inner = s;
+        }
+        if let Some(s) = inner.strip_suffix('|') {
+            inner = s;
+        }
         let mut src_cells = Vec::new();
         for cell in inner.split('|') {
-            let c = ws_strip(&super::md::plain_in(cell.trim()));
+            let c = ws_strip(&super::md::plain_source(cell.trim()));
             src_cells.push(c);
         }
         if src_cells == target_cells {
@@ -613,7 +840,7 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
             continue;
         };
         if ws_strip(&first).is_empty()
-            || ws_strip(&super::md::plain_in(&first)) != ws_strip(&texts[0])
+            || ws_strip(&super::md::plain_source(&first)) != ws_strip(&texts[0])
         {
             continue;
         }
@@ -630,7 +857,7 @@ pub fn tight_list_span_for(doc: &Doc, body: &str, list_idx: usize) -> Option<Blo
                     break;
                 }
             };
-            if ws_strip(&super::md::plain_in(&next)) != ws_strip(&texts[k]) {
+            if ws_strip(&super::md::plain_source(&next)) != ws_strip(&texts[k]) {
                 ok = false;
                 break;
             }
@@ -913,6 +1140,190 @@ mod tests {
                 "identity splice for {:?}",
                 e.plain_text
             );
+        }
+    }
+
+    /// Every root block — including multi-line list items — must resolve to at
+    /// least one edit, so the Formatted view can open any block for editing.
+    #[test]
+    fn every_root_block_has_an_edit() {
+        let body = "# H\n\nPara.\n\n- one\n- two\n\n- multi one\n  continued a\n  continued b\n- multi two\n  continued c\n\n> q one\n> q two\n\n| a | b |\n| --- | --- |\n| x | y |\n\n```c\nint x;\n```\n\n---\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let covered: std::collections::BTreeSet<usize> = edits.iter().map(|e| e.root_idx).collect();
+        for &idx in &doc.root {
+            assert!(
+                covered.contains(&idx),
+                "root block {idx} ({:?}) has no edit",
+                doc.blocks[idx]
+            );
+        }
+    }
+
+    /// Every *displayed* block kind must resolve to at least one edit, so the
+    /// Formatted view can open any block for editing. ASCII art is the one
+    /// deliberate exception (checked separately below).
+    #[test]
+    fn all_displayed_block_kinds_are_editable() {
+        use std::collections::BTreeSet;
+        let cases: &[(&str, &str)] = &[
+            ("heading", "# Heading\n"),
+            ("setext heading 1", "Title\n=====\n"),
+            ("setext heading 2", "Sub\n---\n"),
+            ("heading level 4", "#### Deep\n"),
+            ("paragraph", "A plain paragraph.\n"),
+            ("fenced code", "```rust\nfn main() {}\n```\n"),
+            ("tilde fenced code", "~~~\ncode\n~~~\n"),
+            ("indented code", "    indented code\n"),
+            ("multi-line indented code", "    a\n    b\n"),
+            ("unordered tight list", "- one\n- two\n"),
+            ("ordered tight list", "1. one\n2. two\n"),
+            ("task list", "- [ ] todo\n- [x] done\n"),
+            ("non-gfm task markers", "- [i] note\n- [?] question\n"),
+            ("multi-line list item", "- one\n  continued\n- two\n"),
+            ("loose list", "- one\n\n- two\n"),
+            (
+                "loose multi-paragraph item",
+                "- one\n\n  second para\n\n- two\n",
+            ),
+            ("nested list", "- one\n  - nested\n"),
+            ("nested ordered list", "1. a\n   1. b\n"),
+            ("quote inside list item", "- item\n  > quoted\n"),
+            ("blockquote", "> q one\n> q two\n"),
+            ("nested blockquote", "> > deep\n"),
+            ("quote multiple paragraphs", "> one\n>\n> two\n"),
+            ("quote lazy continuation", "> foo\nbar\n"),
+            ("quote with list", "> - item\n"),
+            ("checklist inside quote", "> - [ ] task\n> - [x] done\n"),
+            ("quote with code", "> ```\n> code\n> ```\n"),
+            ("emphasis-wrapped quote", "> *verse\n> continues*\n"),
+            ("table", "| a | b |\n| --- | --- |\n| x | y |\n"),
+            (
+                "table alignment",
+                "| l | c | r |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n",
+            ),
+            ("table without outer pipes", "a | b\n--- | ---\nx | y\n"),
+            (
+                "table with inline",
+                "| **a** | [b](x) |\n| --- | --- |\n| [[w]] | `c` |\n",
+            ),
+            ("thematic break", "---\n"),
+            ("raw html", "<div>hi</div>\n"),
+            ("multi-line html", "<div>\ntext\n</div>\n"),
+            ("image paragraph", "![alt](img.png)\n"),
+            (
+                "remote image paragraph",
+                "![alt](https://example.com/x.png)\n",
+            ),
+            ("inline formatting", "**b** *i* ~~s~~ `c` [l](x) [[wiki]]\n"),
+        ];
+        for (name, body) in cases {
+            let doc = parse(body);
+            let edits = splicible_root_blocks(&doc, body);
+            let covered: BTreeSet<usize> = edits.iter().map(|e| e.root_idx).collect();
+            for &idx in &doc.root {
+                assert!(
+                    covered.contains(&idx),
+                    "{name}: displayed root block {idx} ({:?}) has no edit",
+                    doc.blocks[idx]
+                );
+            }
+            for e in &edits {
+                assert_eq!(splice(body, e), *body, "{name}: identity splice failed");
+            }
+            // Each sample is one root block; the whole-block editor's span is
+            // the union of its edits, so it must reach every source line.
+            assert_eq!(doc.root.len(), 1, "{name}: expected one root block");
+            let span = union_span(&edits, doc.root[0]).unwrap_or_else(|| panic!("{name}: no span"));
+            assert_eq!(
+                &body[span],
+                body.trim_end_matches('\n'),
+                "{name}: editable span misses part of the block"
+            );
+        }
+    }
+
+    /// The block editor's span is the union of a root block's edits; it must
+    /// cover *all* of the block's source lines, not just the first match.
+    fn union_span(edits: &[BlockEdit], root_idx: usize) -> Option<std::ops::Range<usize>> {
+        let relevant: Vec<&BlockEdit> = edits.iter().filter(|e| e.root_idx == root_idx).collect();
+        if relevant.is_empty() {
+            return None;
+        }
+        let start = relevant.iter().map(|e| e.body_range.start).min()?;
+        let end = relevant.iter().map(|e| e.body_range.end).max()?;
+        Some(start..end)
+    }
+
+    #[test]
+    fn quote_lazy_continuation_is_fully_covered_by_the_span() {
+        let body = "> foo\nbar\n";
+        let doc = parse(body);
+        assert!(matches!(doc.blocks[doc.root[0]], Block::Quote { .. }));
+        let edits = splicible_root_blocks(&doc, body);
+        let span = union_span(&edits, doc.root[0]).expect("quote edit");
+        assert_eq!(
+            &body[span],
+            body.trim_end_matches('\n'),
+            "lazy continuation missing"
+        );
+    }
+
+    #[test]
+    fn pipe_less_table_is_editable_and_covered() {
+        let body = "a | b\n--- | ---\nx | y\n";
+        let doc = parse(body);
+        assert!(
+            matches!(doc.blocks[doc.root[0]], Block::Table { .. }),
+            "expected a table, got {:?}",
+            doc.blocks[doc.root[0]]
+        );
+        let edits = splicible_root_blocks(&doc, body);
+        let span = union_span(&edits, doc.root[0]).expect("table edits");
+        assert_eq!(
+            &body[span],
+            body.trim_end_matches('\n'),
+            "table span does not cover the table"
+        );
+    }
+
+    #[test]
+    fn setext_heading_span_includes_underline() {
+        let body = "Title\n=====\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        let span = union_span(&edits, doc.root[0]).expect("heading edit");
+        assert_eq!(&body[span], body.trim_end_matches('\n'));
+    }
+
+    /// ASCII-art code is rendered preformatted and deliberately *not* splicable
+    /// (re-serialization would re-indent and corrupt the drawing).
+    #[test]
+    fn ascii_art_code_is_not_editable() {
+        let body = "┌───┐\n│ a │\n└───┘\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        assert!(
+            edits.is_empty(),
+            "ascii-art code must not be splicable: {edits:?}"
+        );
+    }
+
+    /// A list whose items each span several source lines must still yield one
+    /// edit per source line (and stay editable).
+    #[test]
+    fn multiline_list_items_are_editable() {
+        let body = "- multi one\n  continued a\n  continued b\n- multi two\n  continued c\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        assert_eq!(
+            edits.len(),
+            5,
+            "expected one edit per source line; got {:?}",
+            edits
+        );
+        for e in &edits {
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
         }
     }
 
@@ -1411,6 +1822,26 @@ mod tests {
         for e in &edits {
             assert_eq!(e.kind, BlockKind::QuoteLine);
             assert!(e.sub_index > 0, "sub_index must be > 0 for sub-units");
+            assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
+        }
+    }
+
+    /// A quote whose whole text is one emphasis span across soft line breaks
+    /// (the common `> *verse…*` shape) must still resolve to per-line
+    /// `QuoteLine` sub-units, i.e. remain editable.
+    #[test]
+    fn emphasis_wrapped_quote_is_splicable() {
+        let body = "> *first line\n> second line*\n";
+        let doc = parse(body);
+        let edits = splicible_root_blocks(&doc, body);
+        assert_eq!(
+            edits.len(),
+            2,
+            "emphasis-wrapped quote must yield two QuoteLine edits; got {:?}",
+            edits
+        );
+        for e in &edits {
+            assert_eq!(e.kind, BlockKind::QuoteLine);
             assert_eq!(splice(body, e), body, "identity failed: {:?}", e);
         }
     }

@@ -830,12 +830,8 @@ fn e2e_inspection() {
         },
     ])
     .unwrap();
-    // Move cursor to end of line (End within a field places at end-of-line).
-    c.apply_events(vec![
-        key_event(Key::End, true, no_mods()),
-        key_event(Key::End, false, no_mods()),
-    ])
-    .unwrap();
+    // The click at the right edge already placed the caret at end-of-line.
+    // (Plain `End` is line-navigation in the rich-line editor, not caret-end.)
     let marker1 = format!("[WYSIWYG-RUST-MRK-{pid}]");
     // Type marker1 into the WYSIWYG heading field. The field is a single-line
     // heading (or a multiline field for a paragraph block). The commit fires
@@ -1036,12 +1032,8 @@ fn e2e_inspection() {
         },
     ])
     .unwrap();
-    // Move caret to the very end of the list field.
-    c.apply_events(vec![
-        key_event(Key::End, true, no_mods()),
-        key_event(Key::End, false, no_mods()),
-    ])
-    .unwrap();
+    // The click at the right edge already placed the caret at end-of-line.
+    // (Plain `End` is line-navigation in the rich-line editor, not caret-end.)
     let check3 = format!("{check_marker}-three");
     // A newline in the list field = a new item (BUG 2 continuation).
     c.apply_events(vec![egui::Event::Text(format!("\n{check3}"))])
@@ -1324,7 +1316,7 @@ fn e2e_c4_edit_navigation() {
     let _ = c.settle(16);
     eprintln!("[c4] typed {marker_a:?}");
 
-    // ArrowDown → navigates to para-b (next splicable line).
+    // ArrowDown at the last row crosses to the next editable block (para-b).
     c.apply_events(vec![
         key_event(Key::ArrowDown, true, no_mods()),
         key_event(Key::ArrowDown, false, no_mods()),
@@ -1343,11 +1335,11 @@ fn e2e_c4_edit_navigation() {
     .unwrap_or_else(|e| {
         dump_tree(
             &mut c,
-            &format!("[c4] ArrowDown did not navigate to para-b ({e})"),
+            &format!("[c4] ArrowDown did not cross to para-b ({e})"),
         );
-        panic!("[c4] ArrowDown did not switch to para-b (see dump)");
+        panic!("[c4] ArrowDown did not cross to para-b (see dump)");
     });
-    eprintln!("[c4] ArrowDown switched to para-b");
+    eprintln!("[c4] ArrowDown crossed to para-b");
 
     // Type marker_b at the end.
     c.apply_events(vec![egui::Event::Text(format!(" {marker_b}"))])
@@ -1725,6 +1717,207 @@ fn e2e_real_db_typing() {
     }
 
     eprintln!("[real] PASS — e2e_real_db_typing (no assertions; watch [frame] stderr)");
+
+    drop(gui);
+    drop(c);
+}
+
+// ---------------------------------------------------------------------------
+// C5 — Enter-at-end creates a genuinely separate block
+// ---------------------------------------------------------------------------
+
+fn seed_c5_corpus(base: &Path) -> (PathBuf, PathBuf) {
+    let corpus = base.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let pid = std::process::id();
+    let page_path = corpus.join(format!("c5-test-{pid}.md"));
+    let content = format!("---\ntype: wiki\n---\n\n# Create Heading\n\n> quote-first-MKR-{pid}\n");
+    fs::write(&page_path, &content).expect("write c5 page");
+    let seed = corpus.join("seed.md");
+    let seed_text = format!("---\ntype: wiki\n---\n\n# Seed Page\n\nseed-marker-{pid}\n");
+    fs::write(&seed, &seed_text).expect("write seed.md");
+    let db_path = base.join("kb.db");
+    let db = kb_db::Db::open(&db_path).expect("open test db");
+    db.migrate().expect("migrate");
+    db.add_root(corpus.to_str().unwrap(), None, true)
+        .expect("add_root");
+    let summary = kb_db::refresh::refresh(&db).unwrap_or_else(|e| panic!("refresh: {e}"));
+    eprintln!(
+        "[c5] seed: indexed={} skipped_no_type={} gc={}",
+        summary.indexed, summary.skipped_no_type, summary.gc
+    );
+    assert!(summary.indexed >= 2, "expected >= 2 indexed pages");
+    drop(db);
+    (corpus, page_path)
+}
+
+#[test]
+fn e2e_c5_create_block_on_enter() {
+    let base = std::env::temp_dir().join(format!("kb-e2e-c5-{}", std::process::id()));
+    let _cleanup = Cleanup::new(base.clone());
+    fs::create_dir_all(&base).ok();
+    let (_corpus, page_file) = seed_c5_corpus(&base);
+
+    let pid = std::process::id();
+    let title = "Create Heading";
+    let first = format!("quote-first-MKR-{pid}");
+    let second = format!("quote-second-MKR-{pid}");
+
+    let db_path = base.join("kb.db");
+    let (gui, port) = match spawn_gui(&db_path) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[c5] {msg} — skipping");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[c5] connect: {msg} — skipping");
+            return;
+        }
+    };
+
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (nodes, root) = flatten_tree(t);
+        find_node(&nodes, root, |n| n.role() == egui::accesskit::Role::Window).is_some()
+    })
+    .expect("[c5] no window within 60 s");
+
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .expect("[c5] home search field did not appear");
+
+    let (nodes, root) = flatten_tree(&tree);
+    let search_field = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[c5] search field");
+    let sfb = nodes.get(&search_field).unwrap().bounds().unwrap();
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, rect_centre(&sfb));
+        c.apply_events(evs).unwrap();
+    }
+    c.apply_events(vec![egui::Event::Text(title.to_string())])
+        .unwrap();
+    let _ = c.settle(16);
+    {
+        let m = no_mods();
+        c.apply_events(vec![
+            key_event(Key::Enter, true, m),
+            key_event(Key::Enter, false, m),
+        ])
+        .unwrap();
+    }
+    let _ = c.settle(16);
+
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+                && n.value().map(|v| v.contains(&first)).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .expect("[c5] page did not open / quote not visible");
+
+    // Double-click the quote to open its whole-block editor.
+    let (nodes, root) = flatten_tree(&tree);
+    let q = find_node(&nodes, root, |n| {
+        (n.role() == egui::accesskit::Role::Label || n.role() == egui::accesskit::Role::TextRun)
+            && n.value().map(|v| v.contains(&first)).unwrap_or(false)
+            && n.bounds()
+                .map(|b| b.x0 > 303.0 && b.x1 < 900.0)
+                .unwrap_or(false)
+    })
+    .expect("[c5] quote node not in document pane");
+    let qb = nodes.get(&q).unwrap().bounds().unwrap();
+    {
+        let mut evs = Vec::new();
+        double_click_at(&mut evs, rect_centre(&qb));
+        c.apply_events(evs).unwrap();
+    }
+    let _ = c.settle(32);
+
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role()) && n.value().map(|v| v.contains(&first)).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .expect("[c5] quote did not enter edit mode");
+    // Let the nav bookkeeping record the end-of-text caret.
+    let _ = c.settle(16);
+
+    // Enter at end → hand off to a fresh pending-block editor.
+    c.apply_events(vec![
+        key_event(Key::Enter, true, no_mods()),
+        key_event(Key::Enter, false, no_mods()),
+    ])
+    .unwrap();
+    let _ = c.settle(32);
+
+    // The pending editor is the document-pane TextEdit that no longer holds
+    // the first quote.
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            is_textedit(n.role())
+                && n.bounds().map(|b| b.x0 > 303.0).unwrap_or(false)
+                && n.value().map(|v| !v.contains(&first)).unwrap_or(true)
+        })
+        .is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(
+            &mut c,
+            &format!("[c5] pending-block editor not found ({e})"),
+        );
+        panic!("[c5] Enter did not open a pending-block editor (see dump)");
+    });
+
+    c.apply_events(vec![egui::Event::Text(format!("> {second}"))])
+        .unwrap();
+    let _ = c.settle(16);
+    c.apply_events(vec![key_event(Key::Escape, true, no_mods())])
+        .unwrap();
+    c.apply_events(vec![key_event(Key::Escape, false, no_mods())])
+        .unwrap();
+    let _ = c.settle(32);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let content = fs::read_to_string(&page_file).ok().unwrap_or_default();
+        if content.contains(&second) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("[c5] second quote not persisted; got:\n{content}");
+        }
+        let _ = c.settle(32);
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    let content = fs::read_to_string(&page_file).expect("[c5] read final file");
+    assert!(
+        content.contains(&first),
+        "[c5] first quote lost:\n{content}"
+    );
+    assert!(
+        content.contains(&format!("> {first}\n\n> {second}")),
+        "[c5] second quote did not become a separate block:\n{content}"
+    );
+    eprintln!("[c5] PASS — e2e_c5_create_block_on_enter");
 
     drop(gui);
     drop(c);

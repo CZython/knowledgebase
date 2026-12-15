@@ -459,6 +459,8 @@ impl App {
         self.state.wysiwyg_editing = None;
         self.state.wysiwyg_split_gen = 0;
         self.state.wysiwyg_selected = None;
+        self.state.wysiwyg_insert_after = None;
+        self.state.wysiwyg_insert_text.clear();
     }
 
     /// `true` when the page at `abs_path` has a corpus row (PLAN-GUI §162–182
@@ -490,6 +492,8 @@ impl App {
             self.state.wysiwyg_split_gen = 0;
             self.state.wysiwyg_selected = None;
             self.state.wysiwyg_focus_grab = false;
+            self.state.wysiwyg_insert_after = None;
+            self.state.wysiwyg_insert_text.clear();
         }
         if let Some(worker) = &self.worker {
             worker.send(data::Cmd::OpenPage(abs_path.to_string()));
@@ -506,6 +510,8 @@ impl App {
         self.state.wysiwyg_split_gen = 0;
         self.state.wysiwyg_selected = None;
         self.state.wysiwyg_focus_grab = false;
+        self.state.wysiwyg_insert_after = None;
+        self.state.wysiwyg_insert_text.clear();
     }
 
     /// Dismiss the open document's conversion/add-root banner for the

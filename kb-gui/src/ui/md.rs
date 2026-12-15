@@ -177,11 +177,29 @@ impl Block {
             Block::Heading { level, inlines } => {
                 let text = ws_strip(&flat_text(inlines));
                 let hashes = "#".repeat(*level as usize);
-                let idx = lines.iter().position(|(_, line)| {
+                if let Some(idx) = lines.iter().position(|(_, line)| {
                     let rest = line.get(hashes.len()..).unwrap_or("");
-                    rest.starts_with([' ', '\t']) && ws_strip(&plain_in(&rest[1..])) == text
-                })?;
-                Some(lines[idx].0..end_of(&lines, idx))
+                    rest.starts_with([' ', '\t']) && ws_strip(&plain_source(&rest[1..])) == text
+                }) {
+                    return Some(lines[idx].0..end_of(&lines, idx));
+                }
+                // Setext form: the heading text line followed by a run of `=`
+                // (level 1) or `-` (level 2).
+                let underline = match level {
+                    1 => '=',
+                    2 => '-',
+                    _ => return None,
+                };
+                for i in 0..lines.len().saturating_sub(1) {
+                    if ws_strip(&plain_source(lines[i].1)) != text {
+                        continue;
+                    }
+                    let u = lines[i + 1].1.trim();
+                    if !u.is_empty() && u.chars().all(|c| c == underline) {
+                        return Some(lines[i].0..end_of(&lines, i + 1));
+                    }
+                }
+                None
             }
             Block::Paragraph { inlines } => {
                 let p0 = std::time::Instant::now();
@@ -201,7 +219,7 @@ impl Block {
                             .map(|(_, l)| *l)
                             .collect::<Vec<_>>()
                             .join("\n");
-                        if ws_strip(&plain_in(&run)) == text {
+                        if ws_strip(&plain_source(&run)) == text {
                             if crate::phase_profile_enabled() {
                                 crate::record_phase_us("md:para search", s0.elapsed().as_micros());
                             }
@@ -215,38 +233,28 @@ impl Block {
                 None
             }
             Block::Code { text, lang } => {
+                // A fence may omit a language (`~~~\ncode\n~~~`), so detect the
+                // fenced form from the source itself rather than `lang`.
+                if let Some((open, close)) = find_fenced_code_span(&lines, text) {
+                    return Some(lines[open].0..end_of(&lines, close));
+                }
                 let idx = find_code_start(&lines, text, lang.as_deref())?;
-                let end = if lang.is_some() {
-                    let close = lines
-                        .iter()
-                        .enumerate()
-                        .skip(idx + 1)
-                        .find(|(_, (_, l))| {
-                            let t = l.trim_start();
-                            t.starts_with("```") || t.starts_with("~~~")
-                        })
-                        .map(|p| p.0)
-                        .unwrap_or(lines.len() - 1);
-                    end_of(&lines, close)
-                } else {
-                    let indent = text
-                        .lines()
-                        .next()
-                        .map(|l| l.chars().take_while(|c| *c == ' ').count())
-                        .unwrap_or(0);
-                    let pad = " ".repeat(indent);
-                    let mut j = idx;
-                    while j + 1 < lines.len() {
-                        let l = lines[j + 1].1;
-                        if l.starts_with(&pad) && !l.trim().is_empty() {
-                            j += 1;
-                        } else {
-                            break;
-                        }
+                let indent = text
+                    .lines()
+                    .next()
+                    .map(|l| l.chars().take_while(|c| *c == ' ').count())
+                    .unwrap_or(0);
+                let pad = " ".repeat(indent);
+                let mut j = idx;
+                while j + 1 < lines.len() {
+                    let l = lines[j + 1].1;
+                    if l.starts_with(&pad) && !l.trim().is_empty() {
+                        j += 1;
+                    } else {
+                        break;
                     }
-                    end_of(&lines, j)
-                };
-                Some(lines[idx].0..end)
+                }
+                Some(lines[idx].0..end_of(&lines, j))
             }
             // A thematic break / horizontal rule is its own source line.
             Block::Rule => {
@@ -486,6 +494,47 @@ fn close_art(out: &mut String) {
     out.push_str("```\n");
 }
 
+/// Locate a fenced code block's `(open_line, close_line)` by matching the
+/// fence characters (``` or ~~~) around the block's literal `text`. Handles
+/// fences with no info string, which `lang` cannot disambiguate.
+fn find_fenced_code_span(lines: &[(usize, &str)], text: &str) -> Option<(usize, usize)> {
+    let target = text.trim_end_matches('\n');
+    for (start, (_, line)) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let fence = if t.starts_with("```") {
+            '`'
+        } else if t.starts_with("~~~") {
+            '~'
+        } else {
+            continue;
+        };
+        let open_len = t.chars().take_while(|&c| c == fence).count();
+        if open_len < 3 {
+            continue;
+        }
+        for (close, (_, cline)) in lines.iter().enumerate().skip(start + 1) {
+            let c = cline.trim();
+            if c.is_empty() {
+                continue;
+            }
+            let n = c.chars().take_while(|&ch| ch == fence).count();
+            if n >= open_len && n == c.chars().count() {
+                let body = lines[start + 1..close]
+                    .iter()
+                    .map(|(_, l)| *l)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if body.trim_end_matches('\n') == target {
+                    return Some((start, close));
+                }
+                // This fence closed a different block; try the next opening.
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Line-index of the first line of a `Code` block by content anchor: the
 /// opening fence carrying the language tag (fenced), or the first source line
 /// whose trimmed content equals the block's first line (indented).
@@ -523,6 +572,13 @@ pub fn plain_in(text: &str) -> String {
         }
     }
     out
+}
+
+/// Source-side counterpart of [`plain_in`]: apply the same preprocessing the
+/// parser does ([`rewrite_wikilinks`]) before flattening, so a source anchor
+/// like `[[target]]` lines up with the IR's link label (`target`).
+pub fn plain_source(text: &str) -> String {
+    plain_in(&rewrite_wikilinks(text))
 }
 
 /// Collapse internal whitespace runs to a single space and trim — used to
