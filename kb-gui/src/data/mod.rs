@@ -379,7 +379,7 @@ impl PostEvt {
     /// de-duplicated by egui (multiple pokes in one frame = one frame).
     pub fn emit(&self, evt: Evt) {
         if std::env::var_os("KB_GUI_TRACE_REPAINT").is_some() {
-            eprintln!("[kb-gui emit] {}", std::mem::discriminant(&evt));
+            eprintln!("[kb-gui emit] {:?}", std::mem::discriminant(&evt));
         }
         let _ = self.tx.send(evt);
         (self.repaint)();

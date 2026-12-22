@@ -1271,7 +1271,12 @@ impl eframe::App for App {
         //    it posts data (see `data::spawn_worker`), and `fold_event`
         //    clears the dirty flag. Idle frames no longer demand a repaint,
         //    so winit parks the event loop until the next input or wake.
-        if self.dirty {
+        //    Any input frame gets *one* follow-up frame because a click can
+        //    mutate state after the widget that depends on it was laid out
+        //    (e.g. entering WYSIWYG edit mode); egui's reactive pass then
+        //    renders the result, and the loop parks again.
+        let had_input = ctx.input(|i| !i.events.is_empty());
+        if self.dirty || had_input {
             ctx.request_repaint();
             self.dirty = false;
         }

@@ -412,6 +412,19 @@ fn double_click_at(events: &mut Vec<egui::Event>, pos: Pos2) {
     }
 }
 
+/// Perform a double-click via `apply_events`, guarding against egui's
+/// triple-click window: if a prior click (e.g. focusing the search field)
+/// happened < `max_double_click_delay` (0.3 s) ago, `click_count` classifies
+/// the second press as a *triple* click and `double_clicked()` stays false.
+/// Sleeping past 0.3 s makes the pair a clean double-click even when the
+/// event-driven app settles immediately.
+fn double_click_client(c: &mut Client, pos: Pos2) {
+    thread::sleep(Duration::from_millis(350));
+    let mut evs = Vec::new();
+    double_click_at(&mut evs, pos);
+    c.apply_events(evs).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // tree helpers
 // ---------------------------------------------------------------------------
@@ -778,11 +791,7 @@ fn e2e_inspection() {
     // C0: single-click now SELECTS the line; double-click opens the editor.
     // Both presses MUST land in one `apply_events` batch (= one egui frame,
     // dt ≈ 0 < 0.3 s `max_double_click_delay`) so `click_count` → 2.
-    {
-        let mut evs = Vec::new();
-        double_click_at(&mut evs, h_centre);
-        c.apply_events(evs).unwrap();
-    }
+    double_click_client(&mut c, h_centre);
     let _ = c.settle(32);
 
     // The heading should now be a text edit in edit mode. BUG 3 made headings
@@ -977,11 +986,7 @@ fn e2e_inspection() {
     // C0: single-click now SELECTS the checklist line; double-click opens the
     // list's raw-text editor. Both presses MUST land in one frame so egui's
     // `click_count` → 2 and `Response::double_clicked()` fires.
-    {
-        let mut evs = Vec::new();
-        double_click_at(&mut evs, ic);
-        c.apply_events(evs).unwrap();
-    }
+    double_click_client(&mut c, ic);
     let _ = c.settle(32);
 
     // The list should now be a multiline TextEdit whose value carries the item
@@ -1289,11 +1294,7 @@ fn e2e_c4_edit_navigation() {
     let pa_bounds = nodes.get(&para_a).unwrap().bounds().unwrap();
     let pa_centre = rect_centre(&pa_bounds);
     eprintln!("[c4] double-clicking para-a at {pa_centre:?}");
-    {
-        let mut evs = Vec::new();
-        double_click_at(&mut evs, pa_centre);
-        c.apply_events(evs).unwrap();
-    }
+    double_click_client(&mut c, pa_centre);
     let _ = c.settle(32);
 
     // Wait for the edit field to appear (TextEdit containing "para-a-").
@@ -1841,11 +1842,7 @@ fn e2e_c5_create_block_on_enter() {
     })
     .expect("[c5] quote node not in document pane");
     let qb = nodes.get(&q).unwrap().bounds().unwrap();
-    {
-        let mut evs = Vec::new();
-        double_click_at(&mut evs, rect_centre(&qb));
-        c.apply_events(evs).unwrap();
-    }
+    double_click_client(&mut c, rect_centre(&qb));
     let _ = c.settle(32);
 
     wait_for_tree(&mut c, Instant::now() + Duration::from_secs(15), &mut |t| {
@@ -1919,6 +1916,287 @@ fn e2e_c5_create_block_on_enter() {
     );
     eprintln!("[c5] PASS — e2e_c5_create_block_on_enter");
 
+    drop(gui);
+    drop(c);
+}
+
+// ---------------------------------------------------------------------------
+// All WYSIWYG block kinds / inline formatting — double-click opens editor
+// ---------------------------------------------------------------------------
+
+fn find_doc_node(
+    tree: &egui::accesskit::TreeUpdate,
+    needle: &str,
+) -> Option<egui::accesskit::Rect> {
+    let (nodes, root) = flatten_tree(tree);
+    let id = find_node(&nodes, root, |n| {
+        let text_matches = n.value().map(|v| v.contains(needle)).unwrap_or(false)
+            || n.label().map(|v| v.contains(needle)).unwrap_or(false);
+        text_matches
+            && n.bounds()
+                .map(|b| b.x0 > 303.0 && b.x1 < 1000.0 && b.y0 > 45.0)
+                .unwrap_or(false)
+    })?;
+    nodes.get(&id).and_then(|n| n.bounds())
+}
+
+fn scroll_doc(c: &mut Client, dy: f32) {
+    c.apply_events(vec![
+        egui::Event::PointerMoved(Pos2::new(600.0, 400.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: no_mods(),
+        },
+    ])
+    .unwrap();
+    let _ = c.settle(16);
+}
+
+fn escape_key(c: &mut Client) {
+    c.apply_events(vec![
+        key_event(Key::Escape, true, no_mods()),
+        key_event(Key::Escape, false, no_mods()),
+    ])
+    .unwrap();
+    let _ = c.settle(16);
+}
+
+fn seed_all_blocks_corpus(base: &Path) -> (PathBuf, String) {
+    let corpus = base.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let pid = std::process::id();
+    let token = format!("allblocks-{pid}");
+    let page_path = corpus.join(format!("allblocks-{pid}.md"));
+    let content = format!(
+        "---\ntype: wiki\n---\n\n\
+# H1-M {token}\n\n\
+## H2-M\n\n\
+### H3-M\n\n\
+#### H4-M\n\n\
+##### H5-M\n\n\
+###### H6-M\n\n\
+para-M **bold-M** *italic-M* ***bi-M*** ~~strike-M~~ `inline-M` [link-M](https://example.test) [[wiki-M]] ![alt-M](nope.png)\n\n\
+rule_above_m\n\n\
+---\n\n\
+<div>html_m</div>\n\n\
+```rust\nfn code_fenced_m() {{}}\n```\n\n\
+    indented_code_m();\n\n\
+- ul_one_m\n- ul_two_m\n\n\
+1. ol_one_m\n\n\
+- [ ] task_open_m\n- [x] task_done_m\n\n\
+> quote_m\n\n\
+| H | V |\n|---|---|\n| table_m | cell_m |\n"
+    );
+    fs::write(&page_path, &content).expect("write all-blocks page");
+    let seed = corpus.join("seed.md");
+    let seed_text = format!("---\ntype: wiki\n---\n\n# Seed Page\n\nseed-marker-{pid}\n");
+    fs::write(&seed, &seed_text).expect("write seed.md");
+    let db_path = base.join("kb.db");
+    let db = kb_db::Db::open(&db_path).expect("open test db");
+    db.migrate().expect("migrate");
+    db.add_root(corpus.to_str().unwrap(), None, true)
+        .expect("add_root");
+    let summary = kb_db::refresh::refresh(&db).unwrap_or_else(|e| panic!("refresh: {e}"));
+    eprintln!(
+        "[blocks] seed: indexed={} skipped_no_type={} gc={}",
+        summary.indexed, summary.skipped_no_type, summary.gc
+    );
+    assert!(summary.indexed >= 2, "expected >= 2 indexed pages");
+    drop(db);
+    (page_path, token)
+}
+
+#[test]
+fn e2e_wysiwyg_all_block_kinds_open_editor() {
+    let base = std::env::temp_dir().join(format!("kb-e2e-blocks-{}", std::process::id()));
+    let _cleanup = Cleanup::new(base.clone());
+    fs::create_dir_all(&base).ok();
+    let (_page_file, ticket) = seed_all_blocks_corpus(&base);
+
+    let db_path = base.join("kb.db");
+    let (gui, port) = match spawn_gui(&db_path) {
+        Ok(g) => g,
+        Err(msg) => {
+            eprintln!("[blocks] {msg} — skipping");
+            return;
+        }
+    };
+    let mut c = match Client::connect(port) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[blocks] connect: {msg} — skipping");
+            return;
+        }
+    };
+
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(60), &mut |t| {
+        let (nodes, root) = flatten_tree(t);
+        find_node(&nodes, root, |n| n.role() == egui::accesskit::Role::Window).is_some()
+    })
+    .expect("[blocks] no window within 60 s");
+
+    // Wait for Home's big search field, then search the unique token + Enter
+    // to open the page.
+    let tree = wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        let (n, r) = flatten_tree(t);
+        find_node(&n, r, |n| {
+            n.role() == egui::accesskit::Role::TextInput
+                && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+        })
+        .is_some()
+    })
+    .expect("[blocks] home search field did not appear");
+
+    let (nodes, root) = flatten_tree(&tree);
+    let search_field = find_node(&nodes, root, |n| {
+        n.role() == egui::accesskit::Role::TextInput
+            && n.bounds().map(|b| (b.x1 - b.x0) > 400.0).unwrap_or(false)
+    })
+    .expect("[blocks] search field");
+    let sfb = nodes.get(&search_field).unwrap().bounds().unwrap();
+    {
+        let mut evs = Vec::new();
+        click_at(&mut evs, rect_centre(&sfb));
+        c.apply_events(evs).unwrap();
+    }
+    c.apply_events(vec![egui::Event::Text(ticket)]).unwrap();
+    let _ = c.settle(16);
+    {
+        let m = no_mods();
+        c.apply_events(vec![
+            key_event(Key::Enter, true, m),
+            key_event(Key::Enter, false, m),
+        ])
+        .unwrap();
+    }
+    let _ = c.settle(16);
+
+    wait_for_tree(&mut c, Instant::now() + Duration::from_secs(30), &mut |t| {
+        find_doc_node(t, "H1-M").is_some()
+    })
+    .unwrap_or_else(|e| {
+        dump_tree(&mut c, &format!("[blocks] page did not open ({e})"));
+        panic!("[blocks] page did not open (see dump)");
+    });
+
+    // All inline formats in the paragraph must be displayed.
+    let tree = c.tree().expect("[blocks] tree after open");
+    for needle in [
+        "para-M", "bold-M", "italic-M", "bi-M", "strike-M", "inline-M", "link-M", "wiki-M", "alt-M",
+    ] {
+        let (nodes, root) = flatten_tree(&tree);
+        let found = find_node(&nodes, root, |n| {
+            n.value().map(|v| v.contains(needle)).unwrap_or(false)
+                || n.label().map(|v| v.contains(needle)).unwrap_or(false)
+        })
+        .is_some();
+        assert!(found, "[blocks] inline format {needle:?} not rendered");
+    }
+    eprintln!("[blocks] all inline formats rendered");
+
+    // Every displayable block kind: double-click its visible node and assert
+    // the whole-block raw editor opens with the expected source substring.
+    let targets: &[(&str, &str, &str)] = &[
+        ("H1-M", "H1-M", "h1"),
+        ("H2-M", "H2-M", "h2"),
+        ("H3-M", "H3-M", "h3"),
+        ("H4-M", "H4-M", "h4"),
+        ("H5-M", "H5-M", "h5"),
+        ("H6-M", "H6-M", "h6"),
+        ("para-M", "bold-M", "paragraph+inline"),
+        ("__RULE__", "---", "horizontal rule"),
+        ("html_m", "html_m", "raw html"),
+        ("code_fenced_m", "code_fenced_m", "fenced code"),
+        ("indented_code_m", "indented_code_m", "indented code"),
+        ("ul_one_m", "ul_one_m", "unordered list"),
+        ("ol_one_m", "ol_one_m", "ordered list"),
+        ("task_open_m", "task_open_m", "task list"),
+        ("quote_m", "quote_m", "quote"),
+        ("table_m", "table_m", "table"),
+    ];
+
+    for (marker, editor_needle, label) in targets {
+        let is_rule = *marker == "__RULE__";
+        // Scroll down until the target is inside the visible document area.
+        // A horizontal rule has no text node, so use the gap between the
+        // adjacent `rule_above_m` paragraph and the `<div>html_m</div>` block.
+        let mut centre = None;
+        for _ in 0..40 {
+            let tree = c.tree().expect("[blocks] tree during scroll");
+            if is_rule {
+                if let (Some(above), Some(html)) = (
+                    find_doc_node(&tree, "rule_above_m"),
+                    find_doc_node(&tree, "html_m"),
+                ) {
+                    if above.y0 > 50.0
+                        && html.y1 < 755.0
+                        && html.y0 > above.y1
+                        && html.y0 - above.y1 < 120.0
+                    {
+                        centre = Some(Pos2::new(
+                            (above.x0 + above.x1) as f32 / 2.0,
+                            (above.y1 + html.y0) as f32 / 2.0,
+                        ));
+                        break;
+                    }
+                }
+            } else if let Some(b) = find_doc_node(&tree, marker) {
+                let cy = (b.y0 + b.y1) as f32 / 2.0;
+                let cx = (b.x0 + b.x1) as f32 / 2.0;
+                if cy > 60.0 && cy < 755.0 {
+                    centre = Some(Pos2::new(cx, cy));
+                    break;
+                }
+            }
+            scroll_doc(&mut c, -120.0);
+        }
+        let centre = centre.unwrap_or_else(|| {
+            dump_tree(
+                &mut c,
+                &format!("[blocks] target {label} ({marker}) not visible"),
+            );
+            panic!("[blocks] target {label} not visible (see dump)");
+        });
+
+        double_click_client(&mut c, centre);
+        wait_for_tree(&mut c, Instant::now() + Duration::from_secs(10), &mut |t| {
+            let (n, r) = flatten_tree(t);
+            find_node(&n, r, |n| {
+                is_textedit(n.role())
+                    && n.value()
+                        .map(|v| v.contains(editor_needle))
+                        .unwrap_or(false)
+            })
+            .is_some()
+        })
+        .unwrap_or_else(|e| {
+            dump_tree(
+                &mut c,
+                &format!("[blocks] {label} did not open editor ({e})"),
+            );
+            panic!("[blocks] {label}: double-click did not open block editor (see dump)");
+        });
+        eprintln!("[blocks] {label}: double-click opened block editor");
+
+        escape_key(&mut c);
+        // Wait for the editor to close before moving on.
+        wait_for_tree(&mut c, Instant::now() + Duration::from_secs(10), &mut |t| {
+            let (n, r) = flatten_tree(t);
+            find_node(&n, r, |n| {
+                is_textedit(n.role())
+                    && n.bounds()
+                        .map(|b| b.x0 > 303.0 && b.x1 < 1000.0)
+                        .unwrap_or(false)
+            })
+            .is_none()
+        })
+        .unwrap_or_else(|_| panic!("[blocks] editor did not close after Escape ({label})"));
+    }
+
+    eprintln!("[blocks] PASS — e2e_wysiwyg_all_block_kinds_open_editor");
     drop(gui);
     drop(c);
 }
