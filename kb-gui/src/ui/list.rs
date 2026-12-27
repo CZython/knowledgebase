@@ -216,35 +216,58 @@ fn group_header(ui: &mut egui::Ui, text: String) {
 /// reloads). The full row:
 /// `title (bold)` + a muted line with `◆` (if gated) + type + rel_path
 /// + updated_at + collection chips for every membership.
-fn paint_row(ui: &mut egui::Ui, app: &mut App, page: &PageRow) {
+fn paint_row(ui: &mut egui::Ui, app: &mut App, page: &PageRow) -> egui::Response {
     let selected = app.state().selected_page.as_deref() == Some(page.abs_path.as_str());
     let title = page.title.clone().unwrap_or_else(|| page.rel_path.clone());
-    let resp = ui.selectable_label(selected, &title);
+    let fill = if selected {
+        ui.visuals().selection.bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let scope = egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::symmetric(4, 2))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(&title);
+                // The muted meta line (a `horizontal_wrapped` keeps the
+                // row readable even in a narrow column): gated marker +
+                // type + updated_at + gate chips + rel_path, wrapping to a
+                // second line as needed.
+                ui.horizontal_wrapped(|ui| {
+                    if page.gated() {
+                        ui.colored_label(egui::Color32::from_rgb(120, 170, 220), "•");
+                    }
+                    ui.weak(&page.type_);
+                    ui.weak(" · ");
+                    if !page.updated_at.is_empty() {
+                        ui.weak(&page.updated_at);
+                        ui.weak(" · ");
+                    }
+                    for gate in &page.gates {
+                        ui.add_space(4.0);
+                        ui.weak(chip_string(gate));
+                    }
+                    ui.weak(" · ");
+                    ui.weak(&page.rel_path);
+                });
+            });
+        });
+    let resp = ui.interact(
+        scope.response.rect,
+        ui.make_persistent_id(("note_row", page.abs_path.as_str())),
+        egui::Sense::click(),
+    );
     if resp.clicked() {
         app.open_page(&page.abs_path);
     }
-
-    // The muted meta line (a `horizontal_wrapped` keeps the row readable
-    // even in a narrow column): gated marker + type + updated_at + gate
-    // chips + rel_path, wrapping to a second line as needed.
-    ui.horizontal_wrapped(|ui| {
-        if page.gated() {
-            ui.colored_label(egui::Color32::from_rgb(120, 170, 220), "•");
-        }
-        ui.weak(&page.type_);
-        ui.weak(" · ");
-        if !page.updated_at.is_empty() {
-            ui.weak(&page.updated_at);
-            ui.weak(" · ");
-        }
-        for gate in &page.gates {
-            ui.add_space(4.0);
-            ui.weak(chip_string(gate));
-        }
-        ui.weak(" · ");
-        ui.weak(&page.rel_path);
-    });
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     ui.add_space(4.0);
+    resp
 }
 
 /// The chip label: the plan says "chip" but in G1 we render the gate as a
@@ -252,4 +275,86 @@ fn paint_row(ui: &mut egui::Ui, app: &mut App, page: &PageRow) {
 /// muted color + spacing). The `⋯` kebab menu is in G2.
 fn chip_string(gate: &str) -> String {
     format!("[{gate}]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LaunchRoute, ThemeChoice};
+
+    fn page() -> PageRow {
+        PageRow {
+            abs_path: "/home/jakub/notes/example.md".to_string(),
+            id: "note:example".to_string(),
+            title: Some("Example page".to_string()),
+            type_: "note".to_string(),
+            rel_path: "a/very/long/relative/path/that/wraps/onto/later/lines/example.md"
+                .to_string(),
+            root: "/home/jakub/notes".to_string(),
+            gates: vec!["alpha".to_string(), "beta".to_string()],
+            tags: vec![],
+            uuid: String::new(),
+            updated_at: "2026-12-27 12:34".to_string(),
+        }
+    }
+
+    #[test]
+    fn clicking_bottom_of_multiline_row_opens_page() {
+        let mut app = App::new(None, LaunchRoute::Home, ThemeChoice::Dark);
+        let p = page();
+        app.state_mut().pages.push(p.clone());
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0));
+
+        let mut row_rect = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    row_rect = Some(paint_row(ui, &mut app, &p).rect);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        let rect = row_rect.expect("paint_row returns a response rect");
+        assert!(
+            rect.height() > 30.0,
+            "row should wrap onto multiple lines, got {rect:?}"
+        );
+
+        let pos = egui::pos2(rect.center().x, rect.max.y - 2.0);
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                paint_row(ui, &mut app, &p);
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            app.state().selected_page.as_deref(),
+            Some(p.abs_path.as_str())
+        );
+    }
 }
