@@ -328,11 +328,18 @@ impl App {
         // that turns it into a live search.)
         let home_text = st.search.query.trim().to_string();
         if home_text.is_empty() {
-            // No query: drop any pending search (the rows stay rendered but
-            // we're not "actively searching" for anything).
+            // No query: drop any pending/stale search and clear the old rows
+            // so the launch screen does not keep showing results for a query
+            // the user has already erased.
             self.home_search_query = None;
             self.home_search_pending = false;
             self.home_enter_open = false;
+            let s = &mut self.state.search;
+            if !s.rows.is_empty() {
+                s.rows.clear();
+                s.cursor = 0;
+                s.missing_tag = None;
+            }
             return;
         }
         // Already dispatched for exactly this text → its result is running
@@ -1957,6 +1964,23 @@ mod home_search_tests {
             uuid_short: String::new(),
             score: None,
         }
+    }
+
+    #[test]
+    fn clearing_home_query_clears_stale_rows() {
+        let mut app = home_app();
+        app.state_mut().search.query = "abc".into();
+        app.home_search_query = Some("abc".into());
+        app.state_mut().search.rows = vec![hit("/r/a.md")];
+        app.state_mut().search.cursor = 0;
+        app.state_mut().search.query.clear();
+
+        egui::__run_test_ui(|ui| app.tick_home_search(ui));
+
+        assert!(app.state().search.rows.is_empty());
+        assert_eq!(app.state().search.cursor, 0);
+        assert_eq!(app.home_search_query, None);
+        assert!(!app.home_search_pending);
     }
 
     /// A result for an older query must not roll the live text (or the row

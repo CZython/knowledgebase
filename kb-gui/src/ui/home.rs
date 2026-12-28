@@ -135,22 +135,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
         // 360 px cap — on a short/tall window the old clamp either wasted
         // the vertical space the list could use or stranded rows below the
         // visible area.
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .show(ui, |ui| {
-                for hit in &rows {
-                    let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
-                    let resp = ui
-                        .selectable_label(false, format!("▤ {title}"))
-                        .on_hover_text(&hit.rel_path);
-                    if resp.clicked() {
-                        app.open_page(&hit.abs_path);
-                        return;
-                    }
-                    ui.weak(hit.rel_path.clone());
-                    ui.add_space(3.0);
-                }
-            });
+        let _ = paint_results(ui, app, &rows);
         if crate::phase_profile_enabled() {
             crate::record_phase_us("home:result_rows", _t_rows.elapsed().as_micros());
         }
@@ -159,6 +144,37 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App) {
     } else if !query.trim().is_empty() {
         ui.weak("No matching pages");
     }
+}
+
+/// Paint the Home results list at the full width of the central panel.
+///
+/// `ScrollArea` defaults to `auto_shrink([true, true])`, which shrinks the
+/// horizontal viewport to the widest row text. On Home that puts the vertical
+/// scrollbar in the middle of the panel instead of at its right edge. Keep the
+/// horizontal axis unshrunk so the list fills the available width.
+fn paint_results(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rows: &[crate::state::SearchHit],
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    egui::ScrollArea::vertical()
+        .id_salt("home_results")
+        .auto_shrink([false, false])
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            for hit in rows {
+                let title = hit.title.clone().unwrap_or_else(|| hit.id.clone());
+                let resp = ui
+                    .selectable_label(false, format!("▤ {title}"))
+                    .on_hover_text(&hit.rel_path);
+                if resp.clicked() {
+                    app.open_page(&hit.abs_path);
+                    return;
+                }
+                ui.weak(hit.rel_path.clone());
+                ui.add_space(3.0);
+            }
+        })
 }
 
 /// Lay out a three-item row (left-to-right) with the *group* centered
@@ -217,4 +233,51 @@ fn centered_row3<W: egui::Widget>(
         ui.place(rect2, make_second()),
         ui.place(rect3, make_third()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LaunchRoute, SearchHit, ThemeChoice};
+
+    fn hit(i: usize) -> SearchHit {
+        SearchHit {
+            abs_path: format!("/r/page-{i}.md"),
+            id: format!("note:page-{i}"),
+            type_: "note".into(),
+            title: Some(format!("Page {i}")),
+            description: None,
+            rel_path: format!("page-{i}.md"),
+            gates: String::new(),
+            uuid: String::new(),
+            uuid_short: String::new(),
+            score: None,
+        }
+    }
+
+    #[test]
+    fn results_scroll_area_fills_available_width() {
+        let mut app = App::new(None, LaunchRoute::Home, ThemeChoice::Dark);
+        let rows: Vec<SearchHit> = (0..20).map(hit).collect();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut list_width = 0.0;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let out = paint_results(ui, &mut app, &rows);
+                    list_width = out.inner_rect.width();
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            list_width > 700.0,
+            "Home results should fill the panel width, got {list_width}"
+        );
+    }
 }
