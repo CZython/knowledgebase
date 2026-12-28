@@ -183,3 +183,72 @@ fn paint_page(app: &mut App, ui: &mut egui::Ui, page: &Option<OpenPageState>, vi
         }
     }
 }
+
+#[cfg(test)]
+mod scroll_sync_tests {
+    use super::*;
+    use crate::state::{LaunchRoute, ThemeChoice};
+
+    fn run_frame(ctx: &egui::Context, app: &mut App, raw: bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if raw {
+                    super::super::editor::paint(app, ui);
+                } else {
+                    super::paint(app, ui);
+                }
+            });
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn toggle_preserves_source_position_across_frontmatter_and_mode_switch() {
+        let mut body = String::from("---\ntype: wiki\ntitle: Scroll Sync\n---\n\n");
+        for i in 0..120 {
+            body.push_str(&format!(
+                "Paragraph {i:03} with enough text to render on a formatted line.\n\n"
+            ));
+        }
+        let target = body.find("Paragraph 060").expect("target paragraph");
+        let mut app = App::new(None, LaunchRoute::Home, ThemeChoice::Dark);
+        app.state_mut().open_page = Some(OpenPageState {
+            abs_path: "/tmp/scroll-sync.md".to_string(),
+            body: Some(body),
+            baseline: None,
+            error: None,
+            kind: DocumentKind::KbPage,
+            banner_dismissed: true,
+        });
+        app.state_mut().view_mode = ViewMode::Raw;
+        app.state_mut().scroll_sync_pending = Some(target);
+
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            run_frame(&ctx, &mut app, true);
+        }
+        assert_eq!(app.state().scroll_sync_pending, None);
+        assert_eq!(app.state().scroll_anchor, target);
+
+        app.toggle_view_mode();
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, false);
+        }
+        assert_eq!(app.state().scroll_sync_pending, None);
+        assert_eq!(app.state().scroll_anchor, target);
+
+        app.toggle_view_mode();
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, true);
+        }
+        assert_eq!(app.state().scroll_sync_pending, None);
+        assert_eq!(app.state().scroll_anchor, target);
+    }
+}

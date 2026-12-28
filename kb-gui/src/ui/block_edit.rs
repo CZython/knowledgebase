@@ -54,6 +54,10 @@ pub struct WysiwygResolution {
     /// Aligned to `doc.blocks` length; precomputed once so the paint loop can
     /// decide read-vs-edit per block without re-solving a span each frame.
     pub splicable: Vec<bool>,
+    /// Per-root-block source spans in the **full** body (frontmatter prefix
+    /// included), aligned to `doc.root`. `None` when a degenerate block has no
+    /// resolvable source span. Used for Raw ↔ Formatted scroll sync.
+    pub root_ranges: Vec<Option<(usize, usize)>>,
 }
 
 /// Derive the [WysiwygResolution] for a full open-page body: split off the
@@ -75,6 +79,30 @@ pub fn compute_resolution(body: &str) -> WysiwygResolution {
     for e in &edits {
         splicable[e.root_idx] = true;
     }
+    let prefix_len = prefix.len();
+    let root_ranges = doc
+        .root
+        .iter()
+        .map(|&idx| {
+            let mut range: Option<(usize, usize)> = None;
+            for e in &edits {
+                if e.root_idx == idx {
+                    let start = prefix_len + e.body_range.start;
+                    let end = prefix_len + e.body_range.end;
+                    range = Some(match range {
+                        Some((a, b)) => (a.min(start), b.max(end)),
+                        None => (start, end),
+                    });
+                }
+            }
+            if range.is_none() {
+                if let Some(r) = doc.blocks.get(idx).and_then(|b| b.range(&md_body)) {
+                    range = Some((prefix_len + r.start, prefix_len + r.end));
+                }
+            }
+            range
+        })
+        .collect();
     WysiwygResolution {
         body: body.to_string(),
         prefix,
@@ -82,7 +110,25 @@ pub fn compute_resolution(body: &str) -> WysiwygResolution {
         doc,
         edits,
         splicable,
+        root_ranges,
     }
+}
+
+/// Root-block index whose source span should anchor a scroll to `byte`.
+/// Picks the last block starting at/before the byte; before the first block
+/// (frontmatter) falls back to the first block with a known span.
+fn target_root_for_byte(ranges: &[Option<(usize, usize)>], byte: usize) -> Option<usize> {
+    let mut chosen = None;
+    for (i, range) in ranges.iter().enumerate() {
+        if let Some((start, _)) = range {
+            if *start <= byte {
+                chosen = Some(i);
+            } else {
+                break;
+            }
+        }
+    }
+    chosen.or_else(|| ranges.iter().position(|r| r.is_some()))
 }
 
 /// Paint the Formatted view as a *view-editable* document.
@@ -117,6 +163,7 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
     let doc = res.doc.clone();
     let edits = res.edits.clone();
     let splicable = res.splicable.clone();
+    let root_ranges = res.root_ranges.clone();
     // `res` is fully read — the App borrow ends here.
 
     if md_body.trim().is_empty() {
@@ -125,14 +172,6 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
         } else {
             "(no body — frontmatter only)"
         });
-        return;
-    }
-
-    if edits.is_empty() {
-        // Nothing splicable (a list-only / quote-only document, etc.) — fall
-        // back to the read-only renderer for the whole body.
-        let mut handler = link_handler(app);
-        render::paint_doc_with(ui, &doc, &mut handler);
         return;
     }
 
@@ -149,49 +188,97 @@ pub fn paint(ui: &mut egui::Ui, app: &mut App, page: &OpenPageState) {
             editable.push(e.root_idx);
         }
     }
+    let pending_target = app.state().scroll_sync_pending;
+    let target_root = pending_target.and_then(|b| target_root_for_byte(&root_ranges, b));
+    let clip_top = ui.clip_rect().top();
+    let mut captured_anchor: Option<usize> = None;
+    let mut scroll_applied = false;
+
     let mut edit_pos: usize = 0;
     let loop0 = std::time::Instant::now();
-    for &idx in &doc.root {
+    for (root_pos, &idx) in doc.root.iter().enumerate() {
+        let block_top = ui.cursor().top();
         let is_splicable = *splicable.get(idx).unwrap_or(&false);
         if !is_splicable {
             let mut handler = link_handler(app);
             render::paint_single_with(ui, &doc, idx, &mut handler);
-            continue;
-        }
-        // Consecutive edits for this root block (document order).
-        let start = edit_pos;
-        while edit_pos < edits.len() && edits[edit_pos].root_idx == idx {
-            edit_pos += 1;
-        }
-        let sub = &edits[start..edit_pos];
-        if sub.is_empty() {
-            let mut handler = link_handler(app);
-            render::paint_single_with(ui, &doc, idx, &mut handler);
-            continue;
-        }
-        // The whole block's source span (union of its per-line sub-edits).
-        let range = sub.iter().map(|e| e.body_range.start).min().unwrap_or(0)
-            ..sub.iter().map(|e| e.body_range.end).max().unwrap_or(0);
-
-        if editing == Some(idx) {
-            let pos = editable.iter().position(|&x| x == idx).unwrap_or(0);
-            let prev_idx = pos.checked_sub(1).map(|p| editable[p]);
-            let next_idx = editable.get(pos + 1).copied();
-            paint_block_editor(
-                ui,
-                app,
-                &prefix,
-                &md_body,
-                idx,
-                range.clone(),
-                (prev_idx, next_idx),
-            );
         } else {
-            paint_block_idle(ui, app, &doc, idx, selected == Some(idx));
+            // Consecutive edits for this root block (document order).
+            let start = edit_pos;
+            while edit_pos < edits.len() && edits[edit_pos].root_idx == idx {
+                edit_pos += 1;
+            }
+            let sub = &edits[start..edit_pos];
+            if sub.is_empty() {
+                let mut handler = link_handler(app);
+                render::paint_single_with(ui, &doc, idx, &mut handler);
+            } else {
+                // The whole block's source span (union of its per-line sub-edits).
+                let range = sub.iter().map(|e| e.body_range.start).min().unwrap_or(0)
+                    ..sub.iter().map(|e| e.body_range.end).max().unwrap_or(0);
+
+                if editing == Some(idx) {
+                    let pos = editable.iter().position(|&x| x == idx).unwrap_or(0);
+                    let prev_idx = pos.checked_sub(1).map(|p| editable[p]);
+                    let next_idx = editable.get(pos + 1).copied();
+                    paint_block_editor(
+                        ui,
+                        app,
+                        &prefix,
+                        &md_body,
+                        idx,
+                        range.clone(),
+                        (prev_idx, next_idx),
+                    );
+                } else {
+                    paint_block_idle(ui, app, &doc, idx, selected == Some(idx));
+                }
+                if insert_after == Some(idx) {
+                    paint_insert_editor(ui, app, &prefix, &md_body, range.end);
+                }
+            }
         }
-        if insert_after == Some(idx) {
-            paint_insert_editor(ui, app, &prefix, &md_body, range.end);
+        let block_bottom = ui.min_rect().bottom();
+
+        let source_range = root_ranges.get(root_pos).copied().flatten();
+        if let Some((start, end)) = source_range {
+            if !scroll_applied && pending_target.is_some() && target_root == Some(root_pos) {
+                let byte = pending_target.unwrap_or(start);
+                let frac = if end > start {
+                    (byte.saturating_sub(start) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let target_y =
+                    block_top + frac * (block_bottom - block_top) + ui.spacing().item_spacing.y;
+                let rect = egui::Rect::from_min_size(
+                    egui::Pos2::new(ui.clip_rect().left(), target_y),
+                    egui::Vec2::splat(1.0),
+                );
+                ui.scroll_to_rect_animation(
+                    rect,
+                    Some(egui::Align::TOP),
+                    egui::style::ScrollAnimation::none(),
+                );
+                scroll_applied = true;
+                captured_anchor = Some(byte);
+            }
+            if captured_anchor.is_none() && block_bottom > clip_top + 0.5 {
+                let frac = if block_bottom > block_top {
+                    ((clip_top - block_top) / (block_bottom - block_top)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let byte = start + ((end.saturating_sub(start)) as f32 * frac) as usize;
+                captured_anchor = Some(byte);
+            }
         }
+    }
+    if let Some(anchor) = captured_anchor {
+        app.state_mut().scroll_anchor = anchor;
+    }
+    if pending_target.is_some() && (scroll_applied || target_root.is_none()) {
+        app.state_mut().scroll_sync_pending = None;
     }
     if crate::phase_profile_enabled() {
         crate::record_phase_us("be:whole loop (render+derive)", loop0.elapsed().as_micros());
@@ -1382,9 +1469,8 @@ mod tests {
         });
     }
 
-    /// A document that is *entirely* non-splicable (a list + a blockquote) must
-    /// fall back to the read-only renderer for the whole body — the early-return
-    /// branch in `paint` when `edits.is_empty()`.
+    /// A document that is *entirely* non-splicable (a list + a blockquote)
+    /// must still render through the read-only per-block path.
     #[test]
     fn paint_non_splicable_only_falls_back() {
         let (mut app, page) = app_page("- one\n- two\n\n> a quote\n");
@@ -1393,6 +1479,24 @@ mod tests {
                 paint(ui, &mut app, &page);
             });
         });
+    }
+
+    #[test]
+    fn root_ranges_include_frontmatter_offset() {
+        let body = "---\ntype: note\n---\n\n# Title\n\nParagraph.\n";
+        let res = compute_resolution(body);
+        assert_eq!(res.root_ranges.len(), res.doc.root.len());
+        let first = res.root_ranges[0].expect("heading range");
+        assert!(first.0 >= res.prefix.len());
+        assert_eq!(
+            first.0,
+            res.prefix.len() + res.md_body.find("# Title").unwrap()
+        );
+        assert_eq!(target_root_for_byte(&res.root_ranges, 0), Some(0));
+        assert_eq!(target_root_for_byte(&res.root_ranges, first.0), Some(0));
+        let second = res.root_ranges[1].expect("paragraph range");
+        assert!(second.0 > first.0);
+        assert_eq!(target_root_for_byte(&res.root_ranges, second.0), Some(1));
     }
 
     /// `split_frontmatter` must return (frame, body) where the *frame* covers

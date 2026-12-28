@@ -35,6 +35,7 @@ use super::md::{self, Align, Block, Doc, Inline};
 /// `handler` receives each clicked link's href; `true` means the click was
 /// handled internally (e.g. resolved to a corpus page and `open_page` was
 /// called), `false` falls back to the system browser via `ui.ctx().open_url`.
+#[allow(dead_code)] // read-only whole-doc entry point, kept for tests/future fallback
 pub fn paint_doc_with<H: FnMut(&str) -> bool + ?Sized>(
     ui: &mut egui::Ui,
     doc: &Doc,

@@ -905,7 +905,11 @@ fn e2e_inspection() {
     let rn = nodes.get(&raw).unwrap();
     let rb = rn.bounds().unwrap();
     let m = no_mods();
-    let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, rb.y0 as f32 + 20.0);
+    // Toggling from Formatted preserves the source position, so the Raw
+    // TextEdit's unclipped bounds can start above the scroll viewport. Click
+    // inside the visible part instead of `rb.y0 + 20` (which can be off-window).
+    let click_y = rb.y0.clamp(80.0, (rb.y1 - 20.0).max(80.0)) + 20.0;
+    let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, click_y as f32);
     c.apply_events(vec![
         egui::Event::PointerMoved(top),
         egui::Event::PointerButton {
@@ -1081,9 +1085,11 @@ fn e2e_inspection() {
     eprintln!("[e2e] Raw editor bounds {rb:?}");
     let m = no_mods();
     // The editor rect is ~1280px tall (desired_rows(80)) so y1 is far below
-    // the 800px viewport — clicking y1-10 would miss. Click the VISIBLE top
-    // region to focus, then Ctrl+End to move the caret to the document end.
-    let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, rb.y0 as f32 + 20.0);
+    // the 800px viewport — clicking y1-10 would miss. Scroll sync can also
+    // leave the unclipped widget top above the viewport, so click a VISIBLE
+    // row to focus, then Ctrl+End to move the caret to the document end.
+    let click_y = rb.y0.clamp(80.0, (rb.y1 - 20.0).max(80.0)) + 20.0;
+    let top = Pos2::new((rb.x0 + rb.x1) as f32 / 2.0, click_y as f32);
     c.apply_events(vec![
         egui::Event::PointerMoved(top),
         egui::Event::PointerButton {

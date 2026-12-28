@@ -114,6 +114,10 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
     let weak_text_color = ui.visuals().weak_text_color();
     let gutter_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
+    let pending_target = app.state().scroll_sync_pending;
+    let mut new_anchor: Option<usize> = None;
+    let mut scroll_applied = false;
+
     // The ONE vertical (and horizontal, for very long lines) scroll area.
     // `auto_shrink(false)` so it never "shrinks to fit" and hides lines.
     egui::ScrollArea::both()
@@ -121,7 +125,7 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink(false)
         .show(ui, |ui_inner| {
             ui_inner.set_min_size(ui_inner.available_size());
-            ui_inner.horizontal(|ui_row| {
+            ui_inner.horizontal_top(|ui_row| {
                 // Reserve the gutter column BEFORE the TextEdit so the
                 // TextEdit wraps in the remaining width. Only the column's
                 // x range is needed here; the numbers are painted *after*
@@ -149,6 +153,57 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
                     .desired_rows(80)
                     .show(ui_row);
 
+                let ends_with_newline: Vec<bool> = out
+                    .galley
+                    .rows
+                    .iter()
+                    .map(|r| r.ends_with_newline)
+                    .collect();
+                let map = source_line_first_row(&ends_with_newline, line_count);
+
+                // ---- Scroll sync (Raw ↔ Formatted) ----------------------
+                // Anchor = byte offset in the full body (which includes
+                // frontmatter). Applying the pending target scrolls to the
+                // target source line; otherwise record the line at the top
+                // of the viewport for the next toggle.
+                let clip_top = ui_row.clip_rect().top();
+                if let Some(byte) = pending_target {
+                    let line = super::scroll_sync::line_for_byte(&text, byte)
+                        .min(line_count.saturating_sub(1));
+                    let row_idx = map.get(line).copied().unwrap_or(0);
+                    let (y, h) = out
+                        .galley
+                        .rows
+                        .get(row_idx)
+                        .map(|r| (out.galley_pos.y + r.pos.y, r.size.y.max(1.0)))
+                        .unwrap_or((out.galley_pos.y, line_height));
+                    let rect = egui::Rect::from_min_size(
+                        Pos2::new(
+                            ui_row.clip_rect().left(),
+                            y + ui_row.spacing().item_spacing.y,
+                        ),
+                        Vec2::new(1.0, h),
+                    );
+                    ui_row.scroll_to_rect_animation(
+                        rect,
+                        Some(egui::Align::TOP),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                    scroll_applied = true;
+                    new_anchor = Some(byte);
+                } else {
+                    let top_row = out
+                        .galley
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| out.galley_pos.y + r.pos.y + r.size.y > clip_top + 0.5)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let source_line = ends_with_newline[..top_row].iter().filter(|&&b| b).count();
+                    new_anchor = Some(super::scroll_sync::line_start_byte(&text, source_line));
+                }
+
                 // ---- Line numbers ----------------------------------------
                 // Paint from `out.galley` / `out.galley_pos`: the galley
                 // the TextEdit *actually* painted, at the real wrap width.
@@ -159,15 +214,6 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
                 if let Some(gutter_rect) = gutter_rect {
                     let painter = ui_row.painter();
                     let x_right = gutter_rect.max.x - GUTTER_RIGHT_PAD + 1.0;
-
-                    let map = source_line_first_row(
-                        &out.galley
-                            .rows
-                            .iter()
-                            .map(|r| r.ends_with_newline)
-                            .collect::<Vec<_>>(),
-                        line_count,
-                    );
 
                     for (i, row_idx) in map.iter().enumerate() {
                         let y_center = out
@@ -198,6 +244,13 @@ pub fn paint(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+
+    if let Some(anchor) = new_anchor {
+        app.state_mut().scroll_anchor = anchor;
+    }
+    if scroll_applied {
+        app.state_mut().scroll_sync_pending = None;
+    }
 
     // Commit back + mark dirty (unchanged semantics from the legacy editor;
     // we still mutate `text` in place through `TextEdit`'s own buffer).

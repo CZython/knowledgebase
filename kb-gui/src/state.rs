@@ -537,6 +537,13 @@ pub struct AppState {
     pub convert_collections: Vec<String>,
     /// Formatted vs Raw body (the top-bar toggle, `Cmd/Ctrl+E`).
     pub view_mode: ViewMode,
+    /// Byte offset in the full page body of the source position at the top of
+    /// the active document view. Used to translate scroll position when
+    /// toggling between Formatted and Raw.
+    pub scroll_anchor: usize,
+    /// One-shot target byte offset for the next paint of the newly selected
+    /// view after a Formatted/Raw toggle.
+    pub scroll_sync_pending: Option<usize>,
     /// The `Cmd+K` overlay's results + query + scope. Kept across close/open
     /// so navigating back into results does not refetch.
     pub search: SearchView,
@@ -664,6 +671,8 @@ impl AppState {
             convert_tags: Vec::new(),
             convert_collections: Vec::new(),
             view_mode: ViewMode::default(),
+            scroll_anchor: 0,
+            scroll_sync_pending: None,
             search: SearchView::default(),
             save_status: crate::data::SaveStatus::default(),
             inspector: InspectorState::default(),

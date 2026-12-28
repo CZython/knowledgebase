@@ -36,6 +36,7 @@ pub(crate) mod outline;
 pub(crate) mod preview;
 pub(crate) mod rail;
 pub(crate) mod render;
+pub(crate) mod scroll_sync;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod splice;
