@@ -461,6 +461,15 @@ impl App {
             ViewMode::Formatted => self.state.view_mode = ViewMode::Raw,
             ViewMode::Raw => self.state.view_mode = ViewMode::Formatted,
         }
+        // Carry the top-of-view source position over to the newly selected
+        // view (the anchor is a byte offset in the full body, so the Raw
+        // frontmatter is accounted for on both sides).
+        self.state.scroll_sync_pending = self
+            .state
+            .open_page
+            .as_ref()
+            .is_some_and(|p| p.body.is_some())
+            .then_some(self.state.scroll_anchor);
         // Switching modes invalidates the WYSIWYG edit focus (a Raw view
         // has no splicable blocks to track).
         self.state.wysiwyg_editing = None;
@@ -494,7 +503,9 @@ impl App {
                 kind: DocumentKind::GenericMarkdown,
                 banner_dismissed: false,
             });
-            // A new page → all WYSIWYG edit-state is stale.
+            // A new page → all WYSIWYG/scroll-sync edit-state is stale.
+            self.state.scroll_anchor = 0;
+            self.state.scroll_sync_pending = None;
             self.state.wysiwyg_editing = None;
             self.state.wysiwyg_split_gen = 0;
             self.state.wysiwyg_selected = None;
@@ -513,6 +524,8 @@ impl App {
     pub fn close_page(&mut self) {
         self.state.selected_page = None;
         self.state.open_page = None;
+        self.state.scroll_anchor = 0;
+        self.state.scroll_sync_pending = None;
         self.state.wysiwyg_editing = None;
         self.state.wysiwyg_split_gen = 0;
         self.state.wysiwyg_selected = None;
