@@ -26,20 +26,50 @@ pub fn paint_if_open(app: &mut App, ui: &mut egui::Ui) {
     if !app.state().search.open {
         return;
     }
-    egui::Window::new("Search")
+    // Only treat clicks outside the box as backdrop clicks after it has been
+    // open for at least one frame. Otherwise the very click on the 🔎 button
+    // that opened the overlay would immediately count as "outside" and close
+    // it again on the same frame.
+    let was_open_id = egui::Id::unique("kb_search_overlay_was_open");
+    let was_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(was_open_id).unwrap_or(false));
+    let mut open = true;
+    let mut close_requested = false;
+    let window = egui::Window::new("Search")
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .min_width(560.0)
         .show(ui.ctx(), |ui| {
-            paint_box(ui, app);
+            close_requested = paint_box(ui, app);
         });
+    // The title-bar close button (enabled by `.open`) flips `open` to false;
+    // a click on the backdrop outside the window also closes the overlay.
+    if let Some(w) = window {
+        if was_open {
+            let rect = w.response.rect;
+            let clicked_outside = ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !rect.contains(pos))
+            });
+            close_requested |= clicked_outside;
+        }
+    }
+    if (!open || close_requested) && app.state().search.open {
+        app.toggle_search(None);
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(was_open_id, app.state().search.open));
 }
 
-fn paint_box(ui: &mut egui::Ui, app: &mut App) {
+/// Paint the overlay contents. Returns `true` when the overlay should close.
+fn paint_box(ui: &mut egui::Ui, app: &mut App) -> bool {
     // Escape closes the overlay (the plan's "Esc closes").
-    if ui.input(|i| i.key_released(egui::Key::Escape)) {
-        app.toggle_search(None);
-        return;
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return true;
     }
 
     // The query field. We paint a *local* copy each frame (egui wants an
@@ -82,7 +112,7 @@ fn paint_box(ui: &mut egui::Ui, app: &mut App) {
     // on the same frame.
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         app.run_search();
-        return;
+        return false;
     }
 
     // Results.
@@ -97,13 +127,16 @@ fn paint_box(ui: &mut egui::Ui, app: &mut App) {
         } else {
             ui.weak("no matching pages");
         }
-        return;
+        return false;
     }
 
     ui.weak(format!("{} result(s)", rows.len()));
     ui.add_space(4.0);
 
+    let mut hit_clicked = false;
     egui::ScrollArea::vertical()
+        .id_salt("search_results")
+        .auto_shrink([false, false])
         .max_height(360.0)
         .show(ui, |ui| {
             for (i, hit) in rows.iter().enumerate() {
@@ -119,7 +152,8 @@ fn paint_box(ui: &mut egui::Ui, app: &mut App) {
 
                 if resp.clicked() {
                     open_hit(app, hit);
-                    return;
+                    hit_clicked = true;
+                    break;
                 }
                 ui.weak(sub.clone());
                 if !hit.gates.is_empty() {
@@ -128,6 +162,9 @@ fn paint_box(ui: &mut egui::Ui, app: &mut App) {
                 ui.add_space(4.0);
             }
         });
+    if hit_clicked {
+        return true;
+    }
 
     // Arrow-key cursor navigation.
     if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
@@ -145,14 +182,59 @@ fn paint_box(ui: &mut egui::Ui, app: &mut App) {
     if !resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         if let Some(hit) = rows.get(cursor) {
             open_hit(app, hit);
+            return true;
         }
     }
+    false
 }
 
-/// Open the clicked / cursor search hit: navigate into the page and close
-/// the overlay (the plan's "Enter opens the top hit and closes the box").
+/// Open the clicked / cursor search hit: navigate into the page. The
+/// caller closes the overlay after the paint pass.
 fn open_hit(app: &mut App, hit: &crate::state::SearchHit) {
     let abs = hit.abs_path.clone();
     app.open_page(&abs);
-    app.toggle_search(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LaunchRoute, ThemeChoice};
+
+    fn run_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            paint_if_open(app, ui);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn escape_closes_search_overlay() {
+        let mut app = App::new(None, LaunchRoute::Home, ThemeChoice::Dark);
+        app.open_search(None);
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, vec![]);
+        assert!(app.state().search.open);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(!app.state().search.open);
+    }
 }
